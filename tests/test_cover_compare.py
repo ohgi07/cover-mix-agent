@@ -10,7 +10,7 @@ import soundfile as sf
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from cover_compare import compare_runs
+from cover_compare import _changed, _comparable, _metrics, compare_runs
 from cover_mix import run
 from test_cover_mix import write_config, write_inputs
 
@@ -72,7 +72,7 @@ def test_default_excerpt_falls_back_to_the_most_sung_window_without_events(tmp_p
     report = json.loads((before / "report.json").read_text(encoding="utf-8"))
     assert report["masking"]["events"] == []
     result = compare_runs(before, after, tmp_path / "cmp", duration_s=4.0)
-    assert result["excerpt"]["reason"].startswith("loudest vocal window")
+    assert result["excerpt"]["reason"].startswith("longest vocal-active window")
     sung = max(report["masking"]["timeline"], key=lambda w: w["vocal_active_s"])
     assert result["excerpt"]["start_s"] == pytest.approx(min(sung["start_s"], 8.0 + 3.0 - 4.0))
 
@@ -81,3 +81,63 @@ def test_explicit_excerpt_start_is_respected(two_runs):
     tmp_path, before, after = two_runs
     result = compare_runs(before, after, tmp_path / "cmp", start_s=1.0, duration_s=4.0)
     assert result["excerpt"] == {"start_s": 1.0, "duration_s": 4.0, "reason": "requested"}
+
+
+# ---------------------------------------------------------------- several vocal tracks
+
+def _multi():
+    return {"inputs": {"backing": "mr.wav", "vocal_offset_ms": 0.0, "vocals": [
+                {"name": "lead", "path": "lead.wav", "group": "lead", "pan": 0.0},
+                {"name": "dbl_l", "path": "dbl_l.wav", "group": "doubles", "pan": 0.5}]},
+            "vocal": {"gain_db": 0.0, "deesser": None},
+            "vocal_groups": {"doubles": {"gain_db": -9.0}}}
+
+
+def _diff(a, b):
+    return _changed(_comparable(a), _comparable(b))
+
+
+def test_track_change_is_reported_by_name():
+    a, b = _multi(), _multi()
+    b["inputs"]["vocals"][1]["pan"] = 0.7
+    assert _diff(a, b) == {"inputs.vocals.dbl_l.pan": [0.5, 0.7]}
+
+
+def test_added_group_and_track_are_reported_once():
+    a, b = _multi(), _multi()
+    b["vocal_groups"]["alto"] = {"gain_db": -6.0, "compressor": {"ratio": 2.0}}
+    b["inputs"]["vocals"].append({"name": "alto1", "path": "alto.wav", "group": "alto", "pan": 0.0})
+    assert set(_diff(a, b)) == {"vocal_groups.alto", "inputs.vocals.alto1", "inputs.vocals.(order)"}
+    assert _diff(a, b)["vocal_groups.alto"][0] is None
+
+
+def test_null_switch_is_reported_once():
+    a, b = _multi(), _multi()
+    b["vocal"]["deesser"] = {"frequency_hz": 6500.0}
+    assert _diff(a, b) == {"vocal.deesser": [None, {"frequency_hz": 6500.0}]}
+
+
+def test_reorder_and_rename_are_visible():
+    a, b = _multi(), _multi()
+    b["inputs"]["vocals"].reverse()
+    assert set(_diff(a, b)) == {"inputs.vocals.(order)"}
+    c = _multi()
+    c["inputs"]["vocals"][1]["name"] = "dbl_x"
+    assert set(_diff(a, c)) == {"inputs.vocals.dbl_l", "inputs.vocals.dbl_x", "inputs.vocals.(order)"}
+
+
+def test_legacy_and_multi_configs_compare():
+    legacy = {"inputs": {"vocal": "lead.wav", "backing": "mr.wav", "vocal_offset_ms": 0.0},
+              "vocal": {"gain_db": 0.0, "deesser": None}}
+    changed = _diff(legacy, _multi())
+    assert {"inputs.vocal", "inputs.vocals", "vocal_groups"} <= set(changed)
+
+
+def test_vocal_masking_events_are_a_metric():
+    report = {"delivery": {"checks": {"integrated_lufs": {"value": -14.0},
+                                      "true_peak_dbtp": {"value": -1.1}}},
+              "vocal_chain": {}, "backing_chain": {}, "master": {"limiter_max_reduction_db": 1.0},
+              "masking": {"vocal_minus_backing_db": {"median": 2.0}, "event_count": 1}}
+    assert _metrics(report)["vocal_masking_event_count"] is None
+    report["vocal_masking"] = {"event_count": 3}
+    assert _metrics(report)["vocal_masking_event_count"] == 3

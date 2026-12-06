@@ -85,11 +85,56 @@ delivery checks. `cover_compare.py` lists the changed settings and metric
 deltas and writes matched-loudness excerpts for listening. To go back to an
 earlier version, copy its `config.json` over `cover.json`.
 
+### Several vocal tracks
+
+Doubles, harmonies, ad-libs, a lead split into several files or a duet: list
+the tracks in `inputs.vocals` and give each a group. Tracks carry only level,
+pan, timing and corrective EQ; each group gets one processing chain. The lead
+group uses the `vocal` section; other groups are defined in `vocal_groups`.
+
+<!-- multi-vocal-example -->
+```json
+{
+  "schema_version": 1,
+  "inputs": {
+    "backing": "mr.wav",
+    "vocals": [
+      {"name": "lead_verse", "path": "lead_verse.wav"},
+      {"name": "lead_chorus", "path": "lead_chorus.wav", "start_s": 62.5},
+      {"name": "dbl_l", "path": "double_1.wav", "group": "doubles", "pan": -0.7},
+      {"name": "dbl_r", "path": "double_2.wav", "group": "doubles", "pan": 0.7},
+      {"name": "harm_hi", "path": "harm_hi.wav", "group": "harmonies", "pan": -0.35, "gain_db": -2},
+      {"name": "harm_lo", "path": "harm_lo.wav", "group": "harmonies", "pan": 0.35},
+      {"name": "adlib", "path": "adlib.wav", "group": "adlibs", "pan": 0.5}
+    ]
+  },
+  "vocal": {"gain_db": 0},
+  "vocal_groups": {
+    "doubles": {"gain_db": -9, "highpass_hz": 150},
+    "harmonies": {"gain_db": -6, "reverb_send_db": 4},
+    "adlibs": {"gain_db": -4, "follow_lead_rider": false}
+  }
+}
+```
+
+- Files start at song time 0 like the backing; a clip exported without its
+  leading silence is placed with `start_s`.
+- `vocal.gain_db` moves every vocal against the backing; a group's `gain_db`
+  is relative to it (default -6 dB).
+- By default each group's tracks are summed and the sum is trimmed once, so
+  the recorded balance between them stays; `"trim": "per_track"` evens out
+  takes recorded at unrelated levels.
+- Other groups follow the lead's rider unless `follow_lead_rider` is false.
+- `backing.duck.key: "all_vocals"` lets any vocal trigger the backing duck.
+- With two or more groups, the run adds `stems/<group>.wav` and a second
+  masking map, `vocal_masking`, for places where other vocals cover the lead.
+
 ### What the chain does
 
 - **Vocal:** trim to a -20 LUFS reference, high-pass, EQ, compressor,
   de-esser, a rider that evens out phrase levels against the backing,
-  optional manual automation, fader, reverb and delay sends.
+  optional manual automation, fader, reverb and delay sends. With several
+  tracks this chain runs once per group.
 - **Backing:** trim to the same reference, EQ, fader, and a dynamic cut in the
   vocal's presence band only while the vocal sings.
 - **Master:** loudness gain and a true-peak limiter; the exported file is

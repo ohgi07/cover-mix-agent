@@ -97,8 +97,13 @@ def masking_map(vocal: np.ndarray, backing: np.ndarray, sr: int, *,
                 gap_threshold_db: float = 6.0, active_range_db: float = 30.0,
                 band_range_db: float = 30.0, min_duration_s: float = 0.3,
                 window_s: float = 5.0, min_window_active_s: float = 0.25,
-                max_events: int = 30) -> dict:
-    """Masking events and a balance timeline at the given (post-fader) levels."""
+                max_events: int = 30, both_active: bool = False) -> dict:
+    """Masking events and a balance timeline at the given (post-fader) levels.
+
+    both_active restricts the analysis to frames where the second signal is
+    active too; use it when that signal is often silent (other vocals), so its
+    silence does not count as balance.
+    """
     if not all(np.isfinite(v) and v > 0 for v in (frame_ms, hop_ms, active_range_db,
                                                   band_range_db, window_s)):
         raise ValueError("Frame, hop, ranges and window must be positive")
@@ -123,6 +128,8 @@ def masking_map(vocal: np.ndarray, backing: np.ndarray, sr: int, *,
 
     loud = float(np.percentile(v_level, 95))
     active = v_level >= max(-70.0, loud - active_range_db)
+    if both_active:
+        active &= b_level >= max(-70.0, float(np.percentile(b_level, 95)) - active_range_db)
     relevant = active[None, :] & (v_bands >= v_bands.max(axis=0, keepdims=True) - band_range_db) \
         & (v_bands > -100.0)
     gap = b_bands - v_bands

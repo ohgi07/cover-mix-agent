@@ -31,8 +31,9 @@ and drum/bass/guitar tooling removed.
    reference versions, and requested deliverables. Carry forward existing
    approvals within their scope.
 4. Check the inputs before processing: sample rates, durations, channel
-   counts, and that the vocal and backing share one timeline (same start). Run
-   `tools/analyze.py` on the vocal for clipping, noise floor, sibilance,
+   counts, and that every vocal track and the backing share one timeline (same
+   start; a clip exported without its leading silence needs `start_s`). Run
+   `tools/analyze.py` on each vocal track for clipping, noise floor, sibilance,
    plosives and pitch. A clipped or noisy recording cannot be fixed by mixing;
    say so instead of hiding it.
 5. Never modify the input files. Level trims, offsets and edits are settings in
@@ -103,15 +104,17 @@ On Windows:
   (for example `uv venv C:\venvs\msa`); pip's deep package paths can exceed the
   Windows path limit inside a long project path.
 
-A full-song render takes roughly one to two minutes; say so before starting.
+A full-song render takes a few minutes (a 4-minute song with one vocal took about
+2-4 minutes on the development laptop; several vocal groups can double that,
+see `docs/knowledge.md`); say so before starting.
 
 ## Available tools
 
 | Tool | What it does | Key args |
 |---|---|---|
-| `tools/cover_mix.py` | **Vocal + stereo backing (cover) renderer.** One declarative JSON config with bounded settings (out-of-range or unknown keys are rejected with the setting's name). Chain: vocal offset -> trim to -20 LUFS -> HPF -> EQ -> compressor -> de-esser (self-keyed dynamic bell) -> rider (keeps K-weighted vocal-minus-backing near its median; does not move the overall balance) -> manual automation -> fader; reverb/delay sends from the post-fader vocal; backing trim -> EQ -> fader -> vocal-keyed dynamic bell duck; master EQ -> optional glue -> loudness gain -> true-peak limiter (4x verified; if limiting leaves it short of the target, pre-limiter gain rises by at most +2 dB, reported). The exported mix.wav is measured once at 8x and trimmed if it overshoots (export_trim_db). `null` bypasses a processor; `sends.delay` and `master.glue` are off unless configured. Inputs at another rate are resampled to `output.sample_rate`. Each render writes a new `runs/NNN-<hash>/` with the resolved `config.json`, 24-bit `mix.wav`, float post-fader stems, `report.json`/`report.txt` (input trims, processor activity, limiter reduction, post-fader masking map, delivery checks). Exit 1 when delivery checks fail. Listening stays pending. | `cover.json [--output-dir DIR] [--print-defaults]` |
+| `tools/cover_mix.py` | **Vocal(s) + stereo backing (cover) renderer.** One declarative JSON config with bounded settings (out-of-range or unknown keys are rejected with the setting's name, before any run folder exists). One vocal (`inputs.vocal`) or up to 16 tracks (`inputs.vocals`) in up to 8 groups: each track has `name`, `path`, `group` (default `lead`), `start_s`, `offset_ms`, `gain_db`, `pan` (constant power for mono, balance for stereo) and `eq`; a group's tracks are summed and the sum trimmed to -20 LUFS (`trim: group` keeps the recorded balance between them, `per_track` evens out takes first), then the group runs the vocal chain. The lead group uses `vocal`; other groups use `vocal_groups.<name>` (same chain without the rider; `gain_db` relative to `vocal.gain_db`, default -6; `follow_lead_rider`; `reverb_send_db`/`delay_send_db`, null = no send). `backing.duck.key` is `lead` or `all_vocals`. Chain: vocal offset -> trim to -20 LUFS -> HPF -> EQ -> compressor -> de-esser (self-keyed dynamic bell) -> rider (keeps K-weighted vocal-minus-backing near its median; does not move the overall balance) -> manual automation -> fader; reverb/delay sends from the post-fader vocal; backing trim -> EQ -> fader -> vocal-keyed dynamic bell duck; master EQ -> optional glue -> loudness gain -> true-peak limiter (4x verified; if limiting leaves it short of the target, pre-limiter gain rises by at most +2 dB, reported). The exported mix.wav is measured once at 8x and trimmed if it overshoots (export_trim_db). `null` bypasses a processor; `sends.delay` and `master.glue` are off unless configured. Inputs at another rate are resampled to `output.sample_rate`. Each render writes a new `runs/NNN-<hash>/` with the resolved `config.json`, 24-bit `mix.wav`, float post-fader stems (plus `stems/<group>.wav` with two or more groups), `report.json`/`report.txt` (input trims, per-group bus trims and processor activity, limiter reduction, post-fader masking map of the lead against the ducked backing, `vocal_masking` of the lead against the other vocals, delivery checks). Exit 1 when delivery checks fail. Listening stays pending. | `cover.json [--output-dir DIR] [--print-defaults]` |
 | `tools/cover_masking.py` | Time-local, post-fader masking map for one vocal over one stereo backing. No normalization: compares the inputs at the levels they will be summed (`--vocal-gain-db` / `--backing-gain-db`, or analyze processed stems). 100 ms frames, 1/3-octave band power, vocal-active frames only; flags cells where the backing exceeds the vocal by more than `--gap-threshold-db` in a band where the vocal has content, merged into timestamped events. Also a per-window vocal-minus-backing timeline and per-band summary. Candidates to audition, not proof of inaudibility. Outputs cover_masking.json/.txt (and .png with `--plot`). | `vocal.wav backing.wav --output-dir DIR [--vocal-gain-db N] [--backing-gain-db N] [--gap-threshold-db N] [--window-s N] [--plot]` |
-| `tools/cover_compare.py` | Compare two cover_mix runs: exact settings diff, before/after measurement deltas, and matched-loudness excerpts of both masters via prepare_audition. Default excerpt starts 1 s before the earlier run's worst masking event. Decision stays pending until listening. | `before_run after_run [--output-dir DIR] [--start S] [--duration S] [--hypothesis TEXT]` |
+| `tools/cover_compare.py` | Compare two cover_mix runs: exact settings diff (vocal tracks keyed by name; an added, removed or switched-on object is listed once; track order changes show as `inputs.vocals.(order)`), before/after measurement deltas, and matched-loudness excerpts of both masters via prepare_audition. Default excerpt starts 1 s before the earlier run's worst masking event. Decision stays pending until listening. | `before_run after_run [--output-dir DIR] [--start S] [--duration S] [--hypothesis TEXT]` |
 | `tools/analyze.py` | Analyze one audio file (vocal, backing or mix): LUFS, LRA, per-channel sample/true peak and crest factor, transient density, spectral centroid, stereo balance/correlation/M-S width, 1/3-octave freq response (mono downmix), hum detection (narrow persistent mains lines in the quietest passages), vocal sibilance/pitch/plosive metrics, 10-band text spectrogram + RMS waveform + PNG. Unmeasurable values are null; files with non-finite samples are rejected. | `<file> --output-dir DIR` |
 | `tools/compare_reference.py` | Compare target mix against reference: 1/3-octave spectral delta (level-matched on the median band delta, `level_match_method`), LUFS/LRA/crest factor delta, worst-channel dBTP, spectral balance by region, ASCII two-sided bar chart, EQ hypotheses for bands above --threshold. Optional `--apply WAV` bakes an inverse-delta EQ (adjacent same-sign bands merged into one filter, max 6 filters, each and the combined response capped at ±6 dB; the set is scaled down (`auto_eq_scale`) rather than worsen any band). The corrected WAV is float and not peak-normalized (`apply_output_peak_dbfs`). Unmeasurable values are null. Outputs comparison.json + comparison.txt. | `reference.wav target.wav --output-dir DIR [--threshold DB] [--apply OUT.wav] [--apply-phase minimum\|zero]` |
 | `tools/prepare_audition.py` | Export paired excerpts with matched loudness and source hashes; linear gain only, no audition performed. | `before.wav after.wav --output-dir NEW_DIR [--start S] [--after-start S] [--duration S]` |
@@ -154,7 +157,7 @@ reason.
 ```
 covers/
 └── <song>/
-    ├── vocal.wav, mr.wav              <- inputs, never modified
+    ├── vocal.wav, mr.wav              <- inputs, never modified (or several vocal files)
     ├── cover.json                     <- working config (the only file the agent edits)
     ├── analysis/                      <- analyze / cover_masking / compare_reference on the inputs
     └── runs/
@@ -163,6 +166,7 @@ covers/
         │   ├── mix.wav                <- 24-bit master: the delivery candidate
         │   ├── vocal_post_fader.wav   <- float stem: dry vocal + sends at mix level
         │   ├── backing_post_fader.wav <- float stem: backing after EQ, fader and duck
+        │   ├── stems/<group>.wav      <- float dry stem per vocal group (two or more groups)
         │   ├── report.json/.txt       <- trims, processor activity, master, masking, delivery
         │   ├── codec/                 <- codec_roundtrip output (when run)
         │   └── compare-<earlier run>/ <- cover_compare output with audition/ excerpts
@@ -171,11 +175,16 @@ covers/
 
 ## Workflow
 
-1. Check that both files share one timeline (same start). Set
-   `inputs.vocal_offset_ms` only for a measured latency offset.
-2. Write a minimal `cover.json` (`schema_version`, `inputs.vocal`,
-   `inputs.backing`); `python tools/cover_mix.py --print-defaults` lists every
-   setting and its default. Render the default chain as the baseline draft.
+1. Check that all files share one timeline (same start). Set
+   `inputs.vocal_offset_ms` (all vocals) or a track's `offset_ms` only for a
+   measured latency offset.
+2. Write a minimal `cover.json` (`schema_version`, `inputs.vocal` or
+   `inputs.vocals`, `inputs.backing`); `python tools/cover_mix.py
+   --print-defaults` lists every setting and its default (in the several-tracks
+   form). With several tracks, put tracks that get the same treatment in one
+   group (lead, doubles, harmonies, ad-libs); split a group only when its
+   tracks need different compression or EQ. Render the default chain as the
+   baseline draft.
 3. Read `runs/NNN-*/report.txt`: delivery checks, input trims, compressor and
    de-esser activity, rider spread, duck depth, limiter reduction and the
    masking events (timestamps, band, gap). Treat masking events as places to
@@ -188,7 +197,10 @@ covers/
    evens out phrases; `backing.duck` frees the vocal's presence band while it
    sings (start at the masking report's `largest_masking_band_hz`, 1-3 dB);
    `vocal.deesser` (raise `threshold_db` when it is active most of the time)
-   and `vocal.eq` address timbre; sends add space.
+   and `vocal.eq` address timbre; sends add space. With several groups, a
+   group's `gain_db`, track `pan` and the group's send offsets set the blend;
+   `vocal_masking` events point at places where another vocal covers the lead
+   (audition them with `tools/cover_compare.py --start <event start>`).
 6. `master.target_lufs` defaults to -14 LUFS and `master.tp_ceiling_dbtp` to
    -1 dBTP (YouTube-oriented house targets, not a platform contract). Lossy
    encoding can raise decoded peaks a little above the ceiling; lower the
@@ -254,7 +266,7 @@ hypotheses; they do not authorize automatic corrective processing.
 |---|---|---|
 | New song | `tools/analyze.py` on vocal and backing, timeline check | Confirm usable inputs, recording problems and the section map. |
 | User supplies a reference | `tools/compare_reference.py` on corresponding passages at matched loudness | Establish intended tone and balance; account for arrangement differences. |
-| Vocal sounds buried in places | Masking events and timeline in the run report (or `tools/cover_masking.py`) | Audition the flagged passages; try the duck, rider or vocal EQ as one change. |
+| Vocal sounds buried in places | Masking events and timeline in the run report (or `tools/cover_masking.py`); with several tracks also `vocal_masking` | Audition the flagged passages; try the duck, rider or vocal EQ as one change; for `vocal_masking` events try the other group's level, pan or EQ. |
 | Suspected sibilance, pitch or pumping issue | Relevant analysis plus audition | Process only an identified audible problem; preserve intentional effects. |
 | Settings changed | `tools/cover_compare.py` on the two runs | Keep, revise or revert according to the stated goal and listening. |
 | Master exported for upload | `tools/codec_roundtrip.py`, then `tools/review_delivery.py` | Verify file properties, peaks and any contracted loudness requirement. |

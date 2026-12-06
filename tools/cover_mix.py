@@ -1,22 +1,26 @@
-"""Render one lead vocal over one stereo backing track from a declarative JSON config.
+"""Render vocals over one stereo backing track from a declarative JSON config.
 
 Built for covers: a finished (often already mastered) stereo backing track plus
-a separately recorded vocal. Every setting lives in one JSON file with bounded
-values, so an agent edits settings, never audio. Each render goes to a new
-numbered folder (runs/NNN-<config hash>) with the resolved config, the master,
-post-fader stems, a masking map and delivery checks, so any version can be
-compared or restored.
+separately recorded vocals: one lead (`inputs.vocal`) or several tracks such as
+doubles, harmonies and ad-libs (`inputs.vocals`, grouped by `group`). Every
+setting lives in one JSON file with bounded values, so an agent edits settings,
+never audio. Each render goes to a new numbered folder (runs/NNN-<config hash>)
+with the resolved config, the master, post-fader stems, masking maps and
+delivery checks, so any version can be compared or restored.
 
 Signal flow:
-  vocal:   offset -> trim to -20 LUFS -> high-pass -> EQ -> compressor ->
-           de-esser (self-keyed dynamic bell) -> rider -> automation -> fader
-  sends:   reverb and delay returns fed from the post-fader vocal
-  backing: trim to -20 LUFS -> EQ -> fader -> duck (vocal-keyed dynamic bell)
+  track:   offset/start -> pan -> track EQ -> track gain (summed per group)
+  group:   trim the sum to -20 LUFS -> high-pass -> EQ -> compressor ->
+           de-esser (self-keyed dynamic bell) -> fader (+ lead rider) -> automation
+  lead:    the `vocal` section; its rider keeps vocal-minus-backing near the median
+  sends:   reverb and delay returns fed from the post-fader groups
+  backing: trim to -20 LUFS -> EQ -> fader -> duck (keyed by the lead or all vocals)
   master:  sum -> EQ -> optional glue -> loudness gain -> true-peak limiter
 
 Input trims make thresholds and fader values mean the same thing for any
-recording level; they are measured and reported, never hidden. A mono vocal is
-centre-panned at constant power. Paths in the config are relative to it.
+recording level; they are measured and reported, never hidden. A mono track is
+panned at constant power (centre by default). Paths in the config are relative
+to it.
 
   python tools/cover_mix.py cover.json [--output-dir DIR] [--print-defaults]
 
@@ -30,17 +34,18 @@ import copy
 import hashlib
 import json
 import math
+import re
 import subprocess
 import sys
-from math import gcd
 from pathlib import Path
 
 import numpy as np
 import pyloudnorm as pyln
 import soundfile as sf
 from scipy import ndimage
-from scipy.signal import butter, resample_poly, sosfilt
+from scipy.signal import butter, sosfilt
 
+from _cover_vocals import add_into, load_raw, offset_samples, pan_track, place, placed_frames
 from _dsp import brickwall_limit, linked_gain, worst_channel_true_peak_dbfs
 from apply_dynamic_eq import _control
 from apply_eq import filter_signal
@@ -51,12 +56,23 @@ SEND_TAIL_S = 3.0
 EQ_TYPES = ("peak", "lowshelf", "highshelf", "highpass", "lowpass")
 
 # --------------------------------------------------------------------------- schema
-# Leaves: ("num", default, lo, hi). Sections: dicts. Processors that are off by
-# default appear in OPTIONAL (their defaults apply once the user enables them).
+# Leaves: ("num", default, lo, hi), ("bool", default), ("text", default, choices),
+# ("name", default or None). Sections: dicts. Processors that are off by default
+# appear in OPTIONAL (their defaults apply once the user enables them).
+
+MAX_TRACKS = 16
+MAX_GROUPS = 8                                       # including lead
+NAME_RE = re.compile(r"[a-z0-9_-]{1,32}")
+RESERVED_NAMES = {"con", "prn", "aux", "nul", *(f"com{i}" for i in range(1, 10)),
+                  *(f"lpt{i}" for i in range(1, 10))}
 
 
 def _num(default, lo, hi):
     return ("num", default, lo, hi)
+
+
+def _text(default, choices):
+    return ("text", default, choices)
 
 
 SCHEMA = {
@@ -93,7 +109,8 @@ SCHEMA = {
         "duck": {"frequency_hz": _num(2500.0, 200, 8000), "q": _num(1.0, 0.3, 6),
                  "max_cut_db": _num(2.0, 0, 6), "threshold_db": _num(-40.0, -70, 0),
                  "range_db": _num(12.0, 1, 30), "attack_ms": _num(10.0, 0.5, 100),
-                 "release_ms": _num(150.0, 10, 1000)},
+                 "release_ms": _num(150.0, 10, 1000),
+                 "key": _text("lead", ("lead", "all_vocals"))},
     },
     "master": {
         "target_lufs": _num(-14.0, -24, -8),
@@ -106,6 +123,27 @@ SCHEMA = {
                "bit_depth": ("choice", 24, (16, 24))},
 }
 OPTIONAL = {"sends.delay", "master.glue"}            # off unless configured
+TRIM = _text("group", ("group", "per_track"))
+
+# Several vocal tracks (inputs.vocals): the lead group keeps the `vocal` section
+# (plus `trim`); other groups have the same chain without the rider.
+MULTI_SCHEMA = copy.deepcopy(SCHEMA)
+MULTI_SCHEMA["inputs"] = {"backing": ("path",), "vocal_offset_ms": SCHEMA["inputs"]["vocal_offset_ms"]}
+MULTI_SCHEMA["vocal"] = {"trim": TRIM, **copy.deepcopy(SCHEMA["vocal"])}
+TRACK_SCHEMA = {
+    "name": ("name", None), "path": ("path",), "group": ("name", "lead"),
+    "start_s": _num(0.0, 0, 3600), "offset_ms": _num(0.0, -2000, 2000),
+    "gain_db": _num(0.0, -24, 12), "pan": _num(0.0, -1, 1), "eq": ("eq",),
+}
+GROUP_SCHEMA = {
+    "gain_db": _num(-6.0, -24, 12), "trim": TRIM,
+    "highpass_hz": copy.deepcopy(SCHEMA["vocal"]["highpass_hz"]), "eq": ("eq",),
+    "compressor": copy.deepcopy(SCHEMA["vocal"]["compressor"]),
+    "deesser": copy.deepcopy(SCHEMA["vocal"]["deesser"]),
+    "automation": ("points",), "follow_lead_rider": ("bool", True),
+    "reverb_send_db": ("nullable", _num(0.0, -24, 12)),
+    "delay_send_db": ("nullable", _num(0.0, -24, 12)),
+}
 EQ_BOUNDS = {"hz": (20, 20000), "db": (-12, 12), "q": (0.1, 10), "slope": (0.1, 2),
              "order": (1, 8)}
 
@@ -116,6 +154,13 @@ def _check_num(value, lo, hi, where):
     if not lo <= value <= hi:
         raise ValueError(f"{where}: {value} outside [{lo}, {hi}]")
     return float(value)
+
+
+def _check_name(value, where):
+    if not isinstance(value, str) or not NAME_RE.fullmatch(value) or value in RESERVED_NAMES:
+        raise ValueError(f"{where}: {value!r} is not a valid name (1-32 lowercase letters, digits, "
+                         "_ or -; not a Windows device name)")
+    return value
 
 
 def _resolve_eq(items, where):
@@ -173,6 +218,9 @@ def _resolve(schema, value, where, base_dir):
         out = {}
         for key, sub in schema.items():
             path = f"{where}.{key}" if where else key
+            if not where and isinstance(sub, dict) and key in value and value[key] is None:
+                raise ValueError(f"{path}: expected an object (a whole section cannot be null; "
+                                 "set its processors to null instead)")
             bypassable = isinstance(sub, dict) or sub[0] == "nullable"
             if bypassable and key in value and value[key] is None:
                 out[key] = None                              # explicit null = bypass
@@ -196,6 +244,22 @@ def _resolve(schema, value, where, base_dir):
         if value not in schema[2]:
             raise ValueError(f"{where}: expected one of {schema[2]}")
         return int(value)
+    if kind == "text":
+        if value is None:
+            return schema[1]
+        if not isinstance(value, str) or value not in schema[2]:
+            raise ValueError(f"{where}: expected one of {schema[2]}")
+        return value
+    if kind == "bool":
+        if value is None:
+            return schema[1]
+        if not isinstance(value, bool):
+            raise ValueError(f"{where}: expected true or false")
+        return value
+    if kind == "name":
+        if value is None and schema[1] is None:
+            raise ValueError(f"{where}: required name")
+        return schema[1] if value is None else _check_name(value, where)
     if kind == "eq":
         return _resolve_eq(value, where)
     if kind == "points":
@@ -210,25 +274,117 @@ def _resolve(schema, value, where, base_dir):
     raise AssertionError(kind)
 
 
+def _resolve_vocals(tracks_raw, groups_raw, base_dir: Path) -> tuple[list, dict]:
+    """Validate inputs.vocals and vocal_groups together (names, membership, limits)."""
+    where = "inputs.vocals"
+    if not isinstance(tracks_raw, list) or not tracks_raw:
+        raise ValueError(f"{where}: expected a list of 1 to {MAX_TRACKS} tracks")
+    if len(tracks_raw) > MAX_TRACKS:
+        raise ValueError(f"{where}: at most {MAX_TRACKS} tracks, got {len(tracks_raw)}")
+    groups_raw = {} if groups_raw is None else groups_raw
+    if not isinstance(groups_raw, dict):
+        raise ValueError("vocal_groups: expected an object")
+    if "lead" in groups_raw:
+        raise ValueError("vocal_groups.lead: the lead group's settings live in 'vocal'")
+    if len(groups_raw) + 1 > MAX_GROUPS:
+        raise ValueError(f"vocal_groups: at most {MAX_GROUPS} groups including lead, "
+                         f"got {len(groups_raw) + 1}")
+    groups = {}
+    for name, value in groups_raw.items():
+        w = f"vocal_groups.{name}"
+        _check_name(name, w)
+        if not isinstance(value, dict):
+            raise ValueError(f"{w}: expected an object (a group cannot be null)")
+        groups[name] = _resolve(GROUP_SCHEMA, value, w, base_dir)
+    tracks, seen = [], set()
+    for i, raw in enumerate(tracks_raw):
+        w = f"{where}[{i}]"
+        if not isinstance(raw, dict):
+            raise ValueError(f"{w}: expected an object")
+        track = _resolve(TRACK_SCHEMA, raw, w, base_dir)
+        if track["name"] in seen:
+            raise ValueError(f"{w}.name: duplicate name {track['name']!r}")
+        seen.add(track["name"])
+        if track["group"] != "lead" and track["group"] not in groups:
+            raise ValueError(f"{w}.group: unknown group {track['group']!r} (define it in vocal_groups)")
+        tracks.append(track)
+    for group in ("lead", *groups):
+        members = [i for i, t in enumerate(tracks) if t["group"] == group]
+        if not members:
+            raise ValueError(f"{where}: at least one track must be in group 'lead'" if group == "lead"
+                             else f"vocal_groups.{group}: no track uses this group")
+        if len(members) == 1 and tracks[members[0]]["gain_db"] != 0:
+            fader = "vocal.gain_db" if group == "lead" else f"vocal_groups.{group}.gain_db"
+            raise ValueError(f"{where}[{members[0]}].gain_db: no effect in a one-track group (the "
+                             f"group bus is trimmed to {REFERENCE_LUFS:g} LUFS); use {fader}")
+    return tracks, groups
+
+
+def _no_duplicate_keys(pairs: list) -> dict:
+    out = {}
+    for key, value in pairs:
+        if key in out:
+            raise ValueError(f"config: duplicate key {key!r} (the later one would silently win)")
+        out[key] = value
+    return out
+
+
 def load_config(path: Path) -> dict:
-    """Read, validate and fill a config. Raises ValueError naming the bad setting."""
+    """Read, validate and fill a config. Raises ValueError naming the bad setting.
+
+    Two input forms: `inputs.vocal` (one vocal, the original form) or
+    `inputs.vocals` (a list of tracks, with `vocal_groups`).
+    """
     path = Path(path)
-    raw = json.loads(path.read_text(encoding="utf-8"))
+    raw = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=_no_duplicate_keys)
     if not isinstance(raw, dict):
         raise ValueError("config: expected a JSON object")
-    return _resolve(SCHEMA, raw, "", path.parent)
+    inputs = raw.get("inputs")
+    if not (isinstance(inputs, dict) and "vocals" in inputs):
+        if "vocal_groups" in raw:
+            raise ValueError("vocal_groups: requires inputs.vocals (a list of vocal tracks)")
+        return _resolve(SCHEMA, raw, "", path.parent)
+    if "vocal" in inputs:
+        raise ValueError("inputs: use either vocal (one file) or vocals (a list), not both")
+    rest = {k: v for k, v in raw.items() if k != "vocal_groups"}
+    rest["inputs"] = {k: v for k, v in inputs.items() if k != "vocals"}
+    resolved = _resolve(MULTI_SCHEMA, rest, "", path.parent)
+    tracks, groups = _resolve_vocals(inputs["vocals"], raw.get("vocal_groups"), path.parent)
+    resolved["inputs"]["vocals"] = tracks
+    out = {}
+    for key, value in resolved.items():
+        out[key] = value
+        if key == "vocal":
+            out["vocal_groups"] = groups
+    return out
 
 
 def default_config() -> dict:
-    """Every setting at its default, optional processors shown enabled for reference."""
-    def fill(schema, where):
+    """Every setting at its default, optional processors shown enabled for reference.
+
+    Shown in the several-tracks form (one lead track plus an example group);
+    the one-vocal form uses `inputs.vocal` instead and has no `vocal.trim`.
+    """
+    def fill(schema):
         if isinstance(schema, dict):
-            return {k: fill(v, f"{where}.{k}" if where else k) for k, v in schema.items()}
+            return {k: fill(v) for k, v in schema.items()}
         kind = schema[0]
         return {"num": lambda: schema[1], "nullable": lambda: schema[1][1],
                 "const": lambda: schema[1], "choice": lambda: schema[1],
+                "text": lambda: schema[1], "bool": lambda: schema[1],
+                "name": lambda: schema[1] or "<name>",
                 "eq": lambda: [], "points": lambda: [], "path": lambda: "<file>.wav"}[kind]()
-    return fill(SCHEMA, "")
+    config = fill(MULTI_SCHEMA)
+    config["inputs"]["vocals"] = [
+        {**fill(TRACK_SCHEMA), "name": "lead", "group": "lead"},
+        {**fill(TRACK_SCHEMA), "name": "<track>", "group": "<group>"},
+    ]
+    out = {}
+    for key, value in config.items():
+        out[key] = value
+        if key == "vocal":
+            out["vocal_groups"] = {"<group>": fill(GROUP_SCHEMA)}
+    return out
 
 
 # --------------------------------------------------------------------------- processors
@@ -376,26 +532,68 @@ def _delay_send(v: np.ndarray, sr: int, p: dict, n_out: int) -> np.ndarray:
 # --------------------------------------------------------------------------- render
 
 def _load(path: Path, sr: int) -> tuple[np.ndarray, dict]:
-    data, file_sr = sf.read(path, always_2d=True, dtype="float64")
-    if not data.size or data.shape[1] not in (1, 2) or not np.isfinite(data).all():
-        raise ValueError(f"{path}: expected finite nonempty mono or stereo audio")
-    info = {"path": str(path), "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
-            "sample_rate": file_sr, "channels": data.shape[1],
-            "duration_s": round(len(data) / file_sr, 3)}
-    if file_sr != sr:
-        g = gcd(sr, file_sr)
-        data = resample_poly(data, sr // g, file_sr // g, axis=0)
-        info["resampled_to"] = sr
+    data, info = load_raw(path, sr)
     return _as_mix_stereo(data, path.name), info
 
 
 def _trim(x: np.ndarray, sr: int, info: dict) -> np.ndarray:
-    loudness = pyln.Meter(sr).integrated_loudness(x)
+    try:
+        loudness = pyln.Meter(sr).integrated_loudness(x)
+    except ValueError:                                    # shorter than one 400 ms block
+        raise ValueError(f"{info['path']}: too short to measure loudness (needs at least 0.4 s)") from None
     if not np.isfinite(loudness):
         raise ValueError(f"{info['path']}: too quiet or short to measure loudness")
     info["loudness_lufs"] = round(float(loudness), 2)
     info["trim_db"] = round(REFERENCE_LUFS - float(loudness), 2)
     return x * _db(REFERENCE_LUFS - float(loudness))
+
+
+def _lufs_or_none(x: np.ndarray, sr: int) -> float | None:
+    try:
+        loudness = float(pyln.Meter(sr).integrated_loudness(x))
+    except ValueError:                                    # shorter than one 400 ms block
+        return None
+    return round(loudness, 2) if np.isfinite(loudness) else None
+
+
+def _group_bus(name: str, tracks: list, group: dict, sr: int, base_dir: Path,
+               global_offset_ms: float) -> tuple[np.ndarray, dict, dict]:
+    """Sum a group's tracks and trim the sum to REFERENCE_LUFS (the chain's input level).
+
+    trim "group": one gain for the sum, so the recorded balance between the
+    tracks stays (a lead split into verse and chorus files keeps its dynamics).
+    trim "per_track": each track is first brought to the reference. Returns the
+    bus (as long as the group's longest track), per-track info and bus info.
+    """
+    bus, infos = None, {}
+    for t in tracks:
+        where = f"inputs.vocals[{t['name']}]"
+        raw, info = load_raw((base_dir / t["path"]).resolve(), sr)
+        offset = offset_samples(sr, t["start_s"], global_offset_ms + t["offset_ms"])
+        try:
+            raw = place(raw, offset)
+        except ValueError as exc:
+            raise ValueError(f"{where}: {exc}") from None
+        x = pan_track(raw, t["pan"])
+        info.update(group=t["group"], start_sample=offset, pan=t["pan"], gain_db=t["gain_db"])
+        if group["trim"] == "per_track":
+            try:
+                x = _trim(x, sr, info)
+            except ValueError:
+                raise ValueError(f"{where}: too quiet or short to measure loudness") from None
+            info["level_lufs"] = info["loudness_lufs"]          # the trim just measured it
+        else:
+            info["level_lufs"] = _lufs_or_none(x, sr)
+        if t["eq"]:
+            x = _apply_eq(x, sr, t["eq"])
+        if t["gain_db"]:
+            x = x * _db(t["gain_db"])
+        infos[t["name"]] = info
+        bus = add_into(bus, x)
+    bus_info = {"path": f"group {name}" + (f" ({tracks[0]['path']})" if len(tracks) == 1 else "")}
+    bus = _trim(bus, sr, bus_info)
+    del bus_info["path"]
+    return bus, infos, {"trim": group["trim"], **bus_info}
 
 
 def _master(mix: np.ndarray, sr: int, p: dict) -> tuple[np.ndarray, dict]:
@@ -435,58 +633,158 @@ def _master(mix: np.ndarray, sr: int, p: dict) -> tuple[np.ndarray, dict]:
     return out, stats
 
 
+FILE_INFO_KEYS = ("path", "sha256", "sample_rate", "channels", "duration_s", "resampled_to")
+
+
+def vocal_plan(config: dict) -> tuple[list, dict]:
+    """Tracks in config order and groups (lead first, then by first appearance).
+
+    The one-vocal form becomes one lead track with neutral settings, so both
+    forms render through the same code.
+    """
+    if "vocals" not in config["inputs"]:
+        track = {"name": "lead", "path": config["inputs"]["vocal"], "group": "lead", "start_s": 0.0,
+                 "offset_ms": 0.0, "gain_db": 0.0, "pan": 0.0, "eq": []}
+        return [track], {"lead": {**config["vocal"], "trim": "group"}}
+    tracks = config["inputs"]["vocals"]
+    groups = {"lead": config["vocal"]}
+    for t in tracks:
+        groups.setdefault(t["group"], config["vocal_groups"].get(t["group"]))
+    return tracks, groups
+
+
+def _chain(x: np.ndarray, sr: int, p: dict, stats: dict) -> np.ndarray:
+    """High-pass, EQ, compressor, de-esser (the per-group vocal chain)."""
+    if p["highpass_hz"]:
+        x = filter_signal(x, sr, {"type": "highpass", "hz": p["highpass_hz"]}, axis=0)
+    x = _apply_eq(x, sr, p["eq"])
+    if p["compressor"]:
+        x, stats["compressor"] = _compress(x, sr, p["compressor"])
+    if p["deesser"]:
+        x, stats["deesser"] = deess(x, sr, p["deesser"])
+    return x
+
+
+def _pad_to(x: np.ndarray, n: int) -> np.ndarray:
+    return np.pad(x, ((0, n - len(x)), (0, 0)))
+
+
+def _group_report(tracks: list, bus_info: dict) -> dict:
+    return {"tracks": [t["name"] for t in tracks], "trim": bus_info["trim"],
+            "bus_loudness_lufs": bus_info["loudness_lufs"], "bus_trim_db": bus_info["trim_db"]}
+
+
+OTHERS_LABELS = {"vocal_minus_backing_db": "lead_minus_others_db",
+                 "vocal_active_fraction": "both_active_fraction", "vocal_active_s": "both_active_s"}
+
+
+def _others_view(m: dict) -> dict:
+    """A masking map of the lead against the other vocals, labelled as such."""
+    def relabel(d):
+        return {OTHERS_LABELS.get(k, k): v for k, v in d.items()}
+    out = relabel(m)
+    out["method"] = "lead vs other vocals, frames where both sing: " + m["method"]
+    out["timeline"] = [relabel(w) for w in m["timeline"]]
+    out["note"] = ("lead dry vs the other groups' dry sum, on frames where both sing; backing and "
+                   "sends excluded; channels summed. The backing and other vocals can cover the "
+                   "lead together without either map flagging it.")
+    return out
+
+
 def render(config: dict, base_dir: Path) -> dict:
-    """Render in memory. Returns audio buffers plus a report (no files written)."""
+    """Render in memory. Returns audio buffers plus a report (no files written).
+
+    The lead group goes first (its chain runs at its own length, then the
+    rider); other groups follow one at a time into running sums, so memory
+    grows with the number of groups, not tracks.
+    """
     sr = config["output"]["sample_rate"]
-    vocal, v_info = _load((base_dir / config["inputs"]["vocal"]).resolve(), sr)
+    tracks, groups = vocal_plan(config)
+    global_ms = config["inputs"]["vocal_offset_ms"]
+    members = {g: [t for t in tracks if t["group"] == g] for g in groups}
+    lead, track_infos, lead_bus = _group_bus("lead", members["lead"], groups["lead"], sr, base_dir,
+                                            global_ms)
+    group_reports = {"lead": _group_report(members["lead"], lead_bus)}
     backing, b_info = _load((base_dir / config["inputs"]["backing"]).resolve(), sr)
-    offset = int(round(config["inputs"]["vocal_offset_ms"] * sr / 1000))
-    vocal = np.pad(vocal, ((offset, 0), (0, 0))) if offset >= 0 else vocal[-offset:]
-    vocal, backing = _trim(vocal, sr, v_info), _trim(backing, sr, b_info)
+    backing = _trim(backing, sr, b_info)
+    n = max(len(backing), *(placed_frames((base_dir / t["path"]).resolve(), sr,
+                                          offset_samples(sr, t["start_s"], global_ms + t["offset_ms"]))
+                            for t in tracks))
 
     vc, report = config["vocal"], {"vocal_chain": {}, "backing_chain": {}, "sends": {}}
-    if vc["highpass_hz"]:
-        vocal = filter_signal(vocal, sr, {"type": "highpass", "hz": vc["highpass_hz"]}, axis=0)
-    vocal = _apply_eq(vocal, sr, vc["eq"])
-    if vc["compressor"]:
-        vocal, report["vocal_chain"]["compressor"] = _compress(vocal, sr, vc["compressor"])
-    if vc["deesser"]:
-        vocal, report["vocal_chain"]["deesser"] = deess(vocal, sr, vc["deesser"])
-
+    lead = _chain(lead, sr, vc, report["vocal_chain"])
     bc = config["backing"]
     backing = _apply_eq(backing, sr, bc["eq"]) * _db(bc["gain_db"])
-    n = max(len(vocal), len(backing))
-    vocal = np.pad(vocal, ((0, n - len(vocal)), (0, 0)))
-    backing = np.pad(backing, ((0, n - len(backing)), (0, 0)))
-
+    lead, backing = _pad_to(lead, n), _pad_to(backing, n)
     if vc["rider"]:
-        ride, report["vocal_chain"]["rider"] = vocal_rider(vocal * _db(vc["gain_db"]), backing,
+        ride, report["vocal_chain"]["rider"] = vocal_rider(lead * _db(vc["gain_db"]), backing,
                                                            sr, **vc["rider"])
     else:
         ride = np.zeros(n)
-    vocal = vocal * _db(ride + _automation(n, sr, vc["automation"]) + vc["gain_db"])[:, None]
-    if bc["duck"]:
-        backing, report["backing_chain"]["duck"] = duck_backing(backing, vocal, sr, **bc["duck"])
+    lead = lead * _db(ride + _automation(n, sr, vc["automation"]) + vc["gain_db"])[:, None]
 
     sends = config["sends"]
     tail = int(SEND_TAIL_S * sr) if (sends["reverb"] or sends["delay"]) else 0
+    vocals, others, send_in, stems = lead, None, {"reverb": lead, "delay": lead}, {}
+    for name in groups:
+        if name == "lead":
+            continue
+        g = groups[name]
+        bus, infos, bus_info = _group_bus(name, members[name], g, sr, base_dir, global_ms)
+        track_infos.update(infos)
+        group_reports[name] = _group_report(members[name], bus_info)
+        bus = _pad_to(_chain(bus, sr, g, group_reports[name]), n)
+        group_reports[name]["follows_lead_rider"] = g["follow_lead_rider"]
+        gain = vc["gain_db"] + g["gain_db"] + _automation(n, sr, g["automation"])
+        dry = bus * _db(gain + ride if g["follow_lead_rider"] else gain)[:, None]
+        vocals = vocals + dry
+        others = dry if others is None else others + dry
+        for fx in ("reverb", "delay"):
+            level = g[f"{fx}_send_db"]
+            if sends[fx] and level is not None:
+                send_in[fx] = send_in[fx] + (dry if level == 0 else dry * _db(level))
+        stems[name] = np.pad(dry, ((0, tail), (0, 0))).astype(np.float32)
+    if stems:
+        stems = {"lead": np.pad(lead, ((0, tail), (0, 0))).astype(np.float32), **stems}
+
+    if bc["duck"]:
+        duck = {k: v for k, v in bc["duck"].items() if k != "key"}
+        key = vocals if bc["duck"]["key"] == "all_vocals" else lead
+        backing, report["backing_chain"]["duck"] = duck_backing(backing, key, sr, **duck)
+        report["backing_chain"]["duck"]["key"] = bc["duck"]["key"]
+
     n_out = n + tail
-    vocal_out = np.pad(vocal, ((0, tail), (0, 0)))
+    vocal_out = np.pad(vocals, ((0, tail), (0, 0)))
     backing_out = np.pad(backing, ((0, tail), (0, 0)))
     wet = np.zeros_like(vocal_out)
     if sends["reverb"]:
-        wet += _reverb_send(vocal, sr, sends["reverb"], n_out)
+        wet += _reverb_send(send_in["reverb"], sr, sends["reverb"], n_out)
         report["sends"]["reverb"] = "on"
     if sends["delay"]:
-        wet += _delay_send(vocal, sr, sends["delay"], n_out)
+        wet += _delay_send(send_in["delay"], sr, sends["delay"], n_out)
         report["sends"]["delay"] = "on"
 
     master, report["master"] = _master(vocal_out + wet + backing_out, sr, config["master"])
-    report["masking"] = masking_map(vocal, backing, sr)
-    report["inputs"] = {"vocal": v_info, "backing": b_info}
+    report["masking"] = masking_map(lead, backing, sr)
+    report["masking"]["note"] = (
+        "lead dry vs backing " + (f"after duck (key: {bc['duck']['key']})" if bc["duck"] else "(no duck)")
+        + "; sends excluded; channels summed")
+    if others is not None:
+        report["vocal_masking"] = _others_view(masking_map(lead, others, sr, both_active=True))
+    if "vocals" in config["inputs"]:
+        report["inputs"] = {"vocals": track_infos, "backing": b_info}
+        report["vocal_groups"] = group_reports
+    else:
+        info = track_infos["lead"]
+        report["inputs"] = {"vocal": {**{k: info[k] for k in FILE_INFO_KEYS if k in info},
+                                      "loudness_lufs": lead_bus["loudness_lufs"],
+                                      "trim_db": lead_bus["trim_db"]},
+                            "backing": b_info}
     return {"sample_rate": sr, "master": master, "vocal_post_fader": vocal_out + wet,
             "backing_post_fader": backing_out, "report": report,
-            "backing_duration_s": b_info["duration_s"]}
+            "backing_duration_s": b_info["duration_s"], "song_duration_s": n / sr,
+            "group_stems": stems,
+            "lead_ride_db": ride}
 
 
 # --------------------------------------------------------------------------- delivery
@@ -508,9 +806,12 @@ def write_master(path: Path, audio: np.ndarray, sr: int, subtype: str, ceiling_d
     raise ValueError(f"Could not bring the master under {ceiling_dbtp} dBTP")
 
 
-def delivery_checks(path: Path, config: dict, backing_duration_s: float,
+def delivery_checks(path: Path, config: dict, min_duration_s: float,
                     true_peak_dbtp: float | None = None) -> dict:
-    """Checks on the exported file. Pass true_peak_dbtp when write_master just measured it."""
+    """Checks on the exported file. Pass true_peak_dbtp when write_master just measured it.
+
+    min_duration_s: the rendered song (backing or longest vocal, whichever ends later).
+    """
     data, sr = sf.read(path, always_2d=True, dtype="float64")
     target, ceiling = config["master"]["target_lufs"], config["master"]["tp_ceiling_dbtp"]
     finite = bool(np.isfinite(data).all())
@@ -528,8 +829,8 @@ def delivery_checks(path: Path, config: dict, backing_duration_s: float,
         "true_peak_dbtp": {"value": round(tp, 2), "limit": ceiling, "ok": tp <= ceiling},
         "integrated_lufs": {"value": round(lufs, 2), "target": target,
                             "ok": abs(lufs - target) <= 1.0},
-        "duration_s": {"value": round(len(data) / sr, 3), "minimum": backing_duration_s,
-                       "ok": len(data) / sr >= backing_duration_s - 0.01},
+        "duration_s": {"value": round(len(data) / sr, 3), "minimum": round(min_duration_s, 3),
+                       "ok": len(data) / sr >= min_duration_s - 0.01},
     }
     return {"passed": all(c["ok"] for c in checks.values()), "checks": checks,
             "note": "Technical checks only; codec round trip and listening are separate."}
@@ -561,6 +862,13 @@ def _text_summary(report: dict, run_dir: Path) -> str:
         lines.append(f"Vocal {name}: " + ", ".join(f"{k}={v}" for k, v in stats.items()))
     for name, stats in report["backing_chain"].items():
         lines.append(f"Backing {name}: " + ", ".join(f"{k}={v}" for k, v in stats.items()))
+    for name, g in report.get("vocal_groups", {}).items():
+        extra = [f"{k} active {v['active_fraction'] * 100:.0f}%" for k, v in g.items()
+                 if k in ("compressor", "deesser")]
+        lines.append(f"Group {name}: tracks {', '.join(g['tracks'])}; trim {g['trim']} "
+                     f"{g['bus_trim_db']:+.1f} dB" + "".join(f"; {e}" for e in extra)
+                     + ("" if name == "lead" else
+                        f"; follows lead rider: {'yes' if g['follows_lead_rider'] else 'no'}"))
     mk = report["masking"]
     lines.append(f"Masking: {mk['event_count']} event(s); vocal-backing median "
                  f"{mk['vocal_minus_backing_db']['median']} dB; largest band "
@@ -568,6 +876,13 @@ def _text_summary(report: dict, run_dir: Path) -> str:
     for e in mk["events"][:5]:
         lines.append(f"  {e['start_s']:.1f}-{e['end_s']:.1f} s  {e['band_low_hz']:.0f}-"
                      f"{e['band_high_hz']:.0f} Hz  gap mean {e['mean_gap_db']:+.1f} dB")
+    vm = report.get("vocal_masking")
+    if vm:
+        lines.append(f"Vocal masking (other vocals over the lead): {vm['event_count']} event(s); "
+                     f"lead-others median {vm['lead_minus_others_db']['median']} dB")
+        for e in vm["events"][:3]:
+            lines.append(f"  {e['start_s']:.1f}-{e['end_s']:.1f} s  {e['band_low_hz']:.0f}-"
+                         f"{e['band_high_hz']:.0f} Hz  gap mean {e['mean_gap_db']:+.1f} dB")
     return "\n".join(lines) + "\n"
 
 
@@ -586,12 +901,17 @@ def run(config_path: Path, output_dir: Path | None = None) -> Path:
     result["report"]["master"]["export_trim_db"] = written["trim_db"]
     sf.write(run_dir / "vocal_post_fader.wav", result["vocal_post_fader"], sr, subtype="FLOAT")
     sf.write(run_dir / "backing_post_fader.wav", result["backing_post_fader"], sr, subtype="FLOAT")
+    if result["group_stems"]:
+        (run_dir / "stems").mkdir()
+        for name, stem in result["group_stems"].items():
+            sf.write(run_dir / "stems" / f"{name}.wav", stem, sr, subtype="FLOAT")
     resolved = copy.deepcopy(config)
     (run_dir / "config.json").write_text(json.dumps(resolved, indent=2), encoding="utf-8")
     report = {"schema": "cover_mix_report/1", "config_sha256": digest,
               "config_source": str(config_path), "git_commit": _git_commit(),
               **result["report"],
-              "delivery": delivery_checks(run_dir / "mix.wav", config, result["backing_duration_s"],
+              "delivery": delivery_checks(run_dir / "mix.wav", config,
+                                          max(result["backing_duration_s"], result["song_duration_s"]),
                                           true_peak_dbtp=written["true_peak_dbtp"]),
               "listening_review": "pending",
               "mix_sha256": hashlib.sha256((run_dir / "mix.wav").read_bytes()).hexdigest()}

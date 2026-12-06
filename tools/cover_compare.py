@@ -4,7 +4,7 @@ Writes compare.json / compare.txt with (1) exactly which settings changed,
 (2) before/after deltas of the key measurements and (3) matched-loudness
 excerpts of both masters (via prepare_audition) for a listening A/B. Without
 --start the excerpt begins 1 s before the earlier run's worst masking event,
-or at its loudest vocal window when nothing was flagged.
+or at its longest vocal-active window when nothing was flagged.
 
 The decision stays "pending": measurements describe the change, listening
 decides it. To revert, copy the earlier run's config.json back over the
@@ -14,6 +14,7 @@ working config (input paths in it are relative to the working config).
 from __future__ import annotations
 
 import argparse
+import copy
 import json
 from pathlib import Path
 
@@ -31,16 +32,36 @@ def _flatten(value, prefix=""):
     return {prefix: value}
 
 
+ORDER_KEY = "(order)"                                 # cannot be a track name
+
+
+def _comparable(config: dict) -> dict:
+    """inputs.vocals keyed by track name, so one track's change reads as one path."""
+    out = copy.deepcopy(config)
+    vocals = out.get("inputs", {}).get("vocals")
+    if isinstance(vocals, list):
+        out["inputs"]["vocals"] = {ORDER_KEY: [t["name"] for t in vocals],
+                                   **{t["name"]: {k: v for k, v in t.items() if k != "name"}
+                                      for t in vocals}}
+    return out
+
+
 def _changed(before: dict, after: dict) -> dict:
+    """Changed leaves; an added, removed or null<->on object is reported once, whole."""
     a, b = _flatten(before), _flatten(after)
     changed = {}
     for key in sorted(set(a) | set(b)):
-        if key not in a or key not in b:
-            # A processor switched between off (null) and on: report the section.
-            section = key.rsplit(".", 1)[0]
-            changed[section] = [_get(before, section), _get(after, section)]
-        elif a[key] != b[key]:
-            changed[key] = [a[key], b[key]]
+        if key in a and key in b:
+            if a[key] != b[key]:
+                changed[key] = [a[key], b[key]]
+            continue
+        parts = key.split(".")
+        for i in range(1, len(parts) + 1):
+            path = ".".join(parts[:i])
+            x, y = _get(before, path), _get(after, path)
+            if not (isinstance(x, dict) and isinstance(y, dict)):
+                changed[path] = [x, y]
+                break
     return changed
 
 
@@ -65,6 +86,7 @@ def _metrics(report: dict) -> dict:
         "limiter_max_reduction_db": report["master"]["limiter_max_reduction_db"],
         "rider_spread_after_db": rider.get("spread_after_db"),
         "duck_mean_cut_when_active_db": duck.get("mean_cut_when_active_db"),
+        "vocal_masking_event_count": (report.get("vocal_masking") or {}).get("event_count"),
     }
 
 
@@ -81,7 +103,7 @@ def _excerpt(report: dict, start_s, duration_s: float, length_s: float) -> dict:
         windows = [w for w in report["masking"]["timeline"] if w["vocal_active_s"]]
         best = max(windows, key=lambda w: w["vocal_active_s"]) if windows else {"start_s": 0.0}
         start = float(best["start_s"])
-        reason = "loudest vocal window (no masking events in the earlier run)"
+        reason = "longest vocal-active window (no masking events in the earlier run)"
     start = round(max(0.0, min(start, length_s - duration_s)), 3)
     return {"start_s": start, "duration_s": duration_s, "reason": reason}
 
@@ -105,7 +127,7 @@ def compare_runs(before: Path, after: Path, output_dir: Path, *, start_s: float 
     audition = prepare_audition(before / "mix.wav", after / "mix.wav", output_dir / "audition",
                                 start=excerpt["start_s"], duration=excerpt["duration_s"])
     result = {"before_run": str(before), "after_run": str(after),
-              "changed_settings": _changed(configs[0], configs[1]),
+              "changed_settings": _changed(_comparable(configs[0]), _comparable(configs[1])),
               "metrics": metrics, "excerpt": excerpt, "audition": audition,
               "hypothesis": hypothesis, "decision": "pending", "listening_review": "pending"}
     (output_dir / "compare.json").write_text(json.dumps(result, indent=2), encoding="utf-8")

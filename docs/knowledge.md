@@ -96,7 +96,7 @@ approved mix, a saved preference, or an earlier run.
 
 ---
 
-## Cover mixing: one vocal over a finished backing
+## Cover mixing: vocals over a finished backing
 
 Classification: project engineering heuristics for `tools/cover_mix.py`,
 written 2026-12-07. Numbers are starting points, not requirements.
@@ -112,10 +112,12 @@ backing, and compare at matched loudness.
 
 ### Input trims
 
-`cover_mix` trims both inputs to -20 LUFS integrated before processing and
-reports the trims. Purpose: compressor and de-esser thresholds, fader values
+`cover_mix` trims the backing and each vocal group (one vocal, or the sum of
+a group's tracks) to -20 LUFS integrated before processing and reports the
+trims. Purpose: compressor and de-esser thresholds, fader values
 and the duck threshold mean the same thing for any recording level. The trims
-do not decide the balance; `vocal.gain_db` and `backing.gain_db` do.
+do not decide the balance; `vocal.gain_db`, the groups' `gain_db` and
+`backing.gain_db` do.
 
 ### Balance and the rider
 
@@ -139,6 +141,45 @@ where the vocal has content. Treat events as places to audition:
   vocal's fundamentals; they rarely justify cutting the backing.
 - Band power ignores spectral fine structure, temporal masking and lyric
   context, so a flagged passage can sound clear and an unflagged one can not.
+
+### Several vocal tracks (groups)
+
+Classification: project engineering heuristics for `inputs.vocals`, written
+2026-12-07; starting points to audition, not measured preferences.
+
+- Put tracks that get the same treatment in one group: lead (one or more
+  files), doubles, harmonies, ad-libs. A group has one chain; split it only
+  when its tracks need different compression or EQ.
+- `trim: "group"` (default) sums a group's tracks and trims the sum once, so
+  the recorded balance between them stays: right for a lead split into verse
+  and chorus files, and for parts recorded at one input gain.
+  `"per_track"` evens out takes recorded at unrelated levels first.
+- The -20 LUFS group bus is level calibration, not identical compressor
+  behaviour: the detector follows the loudest channel, so a hard-panned mono
+  part is compressed about 3 dB earlier than the same part in the centre.
+  Read each group's gain reduction in the report.
+- Starting points: doubles 6-12 dB under the lead, either panned apart
+  (about ±0.7) or tucked in the centre; harmonies 3-9 dB under, panned
+  symmetrically, often with more reverb send than the lead; ad-libs off
+  centre with `follow_lead_rider: false`, because they sing in the lead's
+  gaps, where the lead's ride is only an interpolation between phrases.
+- Duets: put both singers in the lead group so the rider rides both; match
+  their timbres with track EQ.
+- `vocal_masking` events mark places where other vocals cover the lead in a
+  band. They ignore stereo separation (channels are summed), so audition them
+  (`cover_compare.py --start <event start>`) before lowering or moving a part.
+  Its balance figure (`lead_minus_others_db`) uses only frames where the lead
+  and the other vocals both sing. Neither map sees the backing and the other
+  vocals covering the lead together, so listen to dense passages even when
+  both maps are quiet.
+
+Session observation (2026-12-07, development laptop, 4-minute synthetic song at
+48 kHz, two runs; timing varied with machine load): one vocal took 129-230 s
+and peaked at about 2.6 GB of private (committed) memory; 16 tracks in 2
+groups took 232-404 s and 3.6 GB; 8 groups of one track each took 363-462 s
+and 4.4 GB. The peak working set read about 2.1 GB in all three runs.
+Memory grows mainly with the number of groups. Each track also costs about
+6 s for its reported loudness (`level_lufs`) in `group` trim mode.
 
 ### Loudness and peaks for delivery
 
