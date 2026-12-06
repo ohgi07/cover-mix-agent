@@ -181,6 +181,38 @@ and 4.4 GB. The peak working set read about 2.1 GB in all three runs.
 Memory grows mainly with the number of groups. Each track also costs about
 6 s for its reported loudness (`level_lufs`) in `group` trim mode.
 
+### Observations carried over from upstream sessions
+
+Classification: historical session observations from the upstream project
+(cseti007/music-studio-agent, branch `feat/snare-match`), recorded there on
+2026-10-22 and carried over here on 2026-12-07. They come from layering
+library snare samples under a recorded snare in a band multitrack, judged by
+one listener. Applying them to vocal groups is an analogy to audition, not
+evidence about vocals.
+
+- **Set layer levels by blind listening, not by metrics.** A snare layer 6 dB
+  under the close microphone was inaudible in the full mix. In a blind,
+  loudness-matched comparison (one listener, one excerpt) the reference's
+  character was heard only with the layer about 12 dB above the listener's
+  first blend level, and neither the reference measurements nor the
+  descriptor distance predicted that level. For doubles and harmonies, choose
+  a group's `gain_db` with a blind, loudness-matched level sweep in the full
+  mix rather than from `vocal_masking` or a typical range. (Upstream
+  `docs/knowledge.md`, commits 2402530, 447556f, c589404.)
+- **Judge polarity and timing in the full mix, not on one track.** Aligning a
+  layer on the close microphone alone picked the polarity opposite to the one
+  that reinforced the full kit. When a "double" is a copy or a processed
+  version of the lead, check its polarity and offset against the whole mix;
+  `cover_mix` does not detect this. (Upstream `docs/knowledge.md`, commit
+  2402530.)
+- **Deliver audition clips where the listener is.** Send loudness-matched,
+  lossless clips (for example FLAC to a phone) and reveal which clip is which
+  only after the listener answers. `cover_compare.py` already writes matched
+  WAV excerpts, but names them `before.wav` and `after.wav` and has no blind
+  mode: for a blind comparison, rename them (for example A and B), keep the
+  key, and reveal it after the answer. (Upstream
+  `skills/mix-engineering/SKILL.md`, commit ebb1fdb.)
+
 ### Loudness and peaks for delivery
 
 With a loud, limited backing, the master limiter often has little left to do;
