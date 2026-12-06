@@ -6,7 +6,7 @@ not industry requirements or evidence of perceived quality. Never let a green
 score replace listening approval. Project/user instructions take precedence
 over this guidance.
 
-# music-studio-agent (cover edition) — agent instructions
+# cover-mix-agent — agent instructions
 
 ## What this project is
 
@@ -101,7 +101,7 @@ On Windows:
   the session; the test suite reads reports without an explicit encoding and
   fails otherwise.
 - If the checkout path is long, create the virtual environment in a short path
-  (for example `uv venv C:\venvs\msa`); pip's deep package paths can exceed the
+  (for example `uv venv C:\venvs\cma`); pip's deep package paths can exceed the
   Windows path limit inside a long project path.
 
 A full-song render takes a few minutes (a 4-minute song with one vocal took about

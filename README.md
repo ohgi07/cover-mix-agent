@@ -1,4 +1,4 @@
-# music-studio-agent (cover edition)
+# cover-mix-agent
 
 AI-assisted mixing and mastering of **one recorded vocal over one finished
 stereo backing track** (karaoke/MR), for example for a YouTube cover upload.
@@ -32,8 +32,8 @@ delivery-review tools were kept, and the cover tools were added.
 ## Installation
 
 ```bash
-git clone https://github.com/ohgi07/music-studio-agent.git
-cd music-studio-agent
+git clone https://github.com/ohgi07/cover-mix-agent.git
+cd cover-mix-agent
 
 python3 -m venv .venv
 source .venv/bin/activate        # Windows: .venv\Scripts\activate
@@ -42,7 +42,7 @@ pip install -r requirements.txt
 
 On Windows: set `PYTHONUTF8=1` when the system code page is not UTF-8 (for
 example Korean cp949), and create the virtual environment in a short path if
-the checkout path is long (`uv venv C:\venvs\msa`), because deep package paths
+the checkout path is long (`uv venv C:\venvs\cma`), because deep package paths
 can exceed the Windows path limit.
 
 Verify:
