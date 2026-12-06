@@ -103,7 +103,7 @@ def _load_preset(name: str) -> dict:
         raise FileNotFoundError(
             f"Preset '{name}' not found. Available: {', '.join(available)}"
         )
-    with open(path) as f:
+    with open(path, encoding="utf-8") as f:
         return json.load(f)
 
 
@@ -155,7 +155,7 @@ def apply_transient_file(
         "peak_in_dbfs": round(peak_in, 2),
         "peak_out_dbfs": round(peak_out, 2),
     }
-    (output_dir / "transient_report.json").write_text(json.dumps(report, indent=2))
+    (output_dir / "transient_report.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
     return report
 
 
@@ -183,7 +183,7 @@ Examples:
     if args.list_presets:
         presets = sorted(_PRESETS_DIR.glob("transient_*.json"))
         for p in presets:
-            d = json.loads(p.read_text())
+            d = json.loads(p.read_text(encoding="utf-8"))
             s = d.get("settings", {})
             print(f"  {p.stem:<30} attack={s.get('attack_db',0):+.1f} dB  sustain={s.get('sustain_db',0):+.1f} dB  -- {d.get('description','')}")
         return

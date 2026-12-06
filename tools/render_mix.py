@@ -193,7 +193,7 @@ def _find_final_file(track_dir: Path) -> str | None:
     one track never aborts config generation.
     """
     ladder = next((str(track_dir / n) for n in _FINAL_FILE_LADDER if (track_dir / n).exists()), None)
-    operations = [json.loads(p.read_text()) for p in track_dir.glob("*.operation.json")]
+    operations = [json.loads(p.read_text(encoding="utf-8")) for p in track_dir.glob("*.operation.json")]
     if not operations:
         return ladder
     inputs = {op.get("input") for op in operations}
@@ -295,7 +295,7 @@ def generate_config(session_dir: Path, output_path: Path, style: str | None = No
     sr = 48000
     session_json = session_dir / "session.json"
     if session_json.exists():
-        with open(session_json) as f:
+        with open(session_json, encoding="utf-8") as f:
             sr = json.load(f).get("sample_rate", 48000)
 
     style_bus_defaults = _load_style_bus_defaults(style)
@@ -425,7 +425,7 @@ def generate_config(session_dir: Path, output_path: Path, style: str | None = No
         for name, trim in auto_trims.items():
             config["buses"][name]["auto_trim_db"] = trim
 
-    with open(output_path, "w") as f:
+    with open(output_path, "w", encoding="utf-8") as f:
         json.dump(config, f, indent=2)
 
     n_gtr = sum(1 for t in tracks if _guitarist_prefix(t["name"]))
@@ -648,7 +648,7 @@ def _apply_comp_preset(buf: np.ndarray, preset_name: str, sr: int) -> np.ndarray
     path = PRESETS_DIR / f"{preset_name}.json"
     if not path.exists():
         raise FileNotFoundError(f"Preset not found: {path}")
-    with open(path) as f:
+    with open(path, encoding="utf-8") as f:
         p = json.load(f)
     s = p["settings"]
     return _linked_compress(buf, sr, s["threshold_db"], s["ratio"], s["attack_ms"],
@@ -1055,7 +1055,7 @@ def validate_mix_config(config: dict, pending_files=()) -> None:
 
 
 def render_mix(config_path: Path, output_wav: Path | None = None, render_stems: bool = False, stage: str | None = None) -> None:
-    with open(config_path) as f:
+    with open(config_path, encoding="utf-8") as f:
         config = json.load(f)
     validate_mix_config(config)
     sr: int = config["sample_rate"]
@@ -1582,7 +1582,7 @@ def render_mix(config_path: Path, output_wav: Path | None = None, render_stems: 
         "phase_warnings": phase_warnings,
     }
     report_path = output_wav.with_name(output_wav.stem + "_report.json")
-    with open(report_path, "w") as f:
+    with open(report_path, "w", encoding="utf-8") as f:
         json.dump(report, f, indent=2)
 
     print(f"\nOutput: {output_wav}")
@@ -1660,14 +1660,14 @@ Examples:
         config_path = Path(args.input)
         if not config_path.is_file():
             parser.error(f"Config file not found: {config_path}")
-        with open(config_path) as f:
+        with open(config_path, encoding="utf-8") as f:
             config = json.load(f)
         print(f"Recomputing per-bus auto-trim (target -18 LUFS per bus) for {config_path}")
         auto_trims = _compute_bus_auto_trims(config, target_lufs=-18.0, verbose=True)
         for name, trim in auto_trims.items():
             if name in config["buses"]:
                 config["buses"][name]["auto_trim_db"] = trim
-        with open(config_path, "w") as f:
+        with open(config_path, "w", encoding="utf-8") as f:
             json.dump(config, f, indent=2)
         print(f"\nUpdated auto_trim_db on {len(auto_trims)} buses in {config_path}")
 

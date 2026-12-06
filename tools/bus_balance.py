@@ -47,7 +47,7 @@ def _effective_volume_db(bus_name: str, buses_cfg: dict) -> float:
 
 def measure_buses(config_path: Path) -> list[dict]:
     """Measure every stems/stem_<bus>.wav, loudest first."""
-    config = json.loads(Path(config_path).read_text())
+    config = json.loads(Path(config_path).read_text(encoding="utf-8"))
     session_dir = Path(config.get("session_dir", Path(config_path).parent))
     stems_dir = session_dir / "stems"
     if not stems_dir.exists():

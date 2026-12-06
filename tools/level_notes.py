@@ -134,7 +134,7 @@ def level_notes_file(input_path: Path, output_path: Path, start_sec: float,
     output_path.parent.mkdir(parents=True, exist_ok=True)
     sf.write(output_path, output, sr, subtype="FLOAT")
     report.update(input=str(input_path), output=str(output_path))
-    output_path.with_suffix(".report.json").write_text(json.dumps(report, indent=2))
+    output_path.with_suffix(".report.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
     return report
 
 

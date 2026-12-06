@@ -105,7 +105,7 @@ def main() -> None:
                             lp_hz=args.lp_hz, mix=args.mix)
     print(json.dumps(report, indent=2))
     report_path = args.output_dir / (args.input.stem + "_octaver_report.json")
-    report_path.write_text(json.dumps(report, indent=2))
+    report_path.write_text(json.dumps(report, indent=2), encoding="utf-8")
 
 
 if __name__ == "__main__":

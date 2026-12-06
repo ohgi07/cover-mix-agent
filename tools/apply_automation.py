@@ -34,7 +34,7 @@ def apply_automation(input_path: Path, output_dir: Path, points: list[list[float
     sf.write(output, data, sr, subtype="FLOAT")
     report = {"input": str(input_path), "output": str(output), "points": points,
               "sample_rate": sr, "channels": data.shape[1], "frames": len(data)}
-    output.with_suffix(".report.json").write_text(json.dumps(report, indent=2))
+    output.with_suffix(".report.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
     return report
 
 
@@ -45,4 +45,4 @@ if __name__ == "__main__":
     parser.add_argument("--points", type=Path, required=True, help="JSON list of [seconds, gain_db] pairs")
     args = parser.parse_args()
     print(json.dumps(apply_automation(args.input, args.output_dir,
-                                     json.loads(args.points.read_text())), indent=2))
+                                     json.loads(args.points.read_text(encoding="utf-8"))), indent=2))
