@@ -520,3 +520,54 @@ def test_vocal_masking_labels_its_joint_activity(tmp_path):
     assert all("both_active_s" in w and "vocal_active_s" not in w for w in vm["timeline"])
     assert "both sing" in vm["method"]
     assert "together" in vm["note"]
+
+
+# ---------------------------------------------------------------- phase check (warnings only)
+
+def test_phase_check_warns_about_copied_or_inverted_doubles(tmp_path):
+    write_song(tmp_path)
+    lead, _ = sf.read(tmp_path / "lead.wav")
+    sf.write(tmp_path / "flip.wav", -lead, SR, subtype="FLOAT")
+    write_phrases(tmp_path, "real.wav", [(0.5, 2.0, -21, 31)], 6.0)
+    tracks = [{"name": "lead", "path": "lead.wav"},
+              {"name": "copy", "path": "lead.wav", "group": "doubles", "pan": -0.7},
+              {"name": "flip", "path": "flip.wav", "group": "doubles", "pan": 0.7},
+              {"name": "real", "path": "real.wav", "group": "harmonies"}]
+    report = render_multi(tmp_path, tracks=tracks,
+                          groups={"doubles": {}, "harmonies": {}})["report"]
+    found = {tuple(w["tracks"]): w for w in report["phase_check"]["warnings"]}
+    assert found[("lead", "copy")]["kind"].startswith("correlated")
+    assert found[("lead", "copy")]["correlation"] > 0.9
+    assert found[("lead", "flip")]["kind"].startswith("anti-correlated")
+    assert found[("lead", "flip")]["correlation"] < -0.9
+    assert not any("real" in pair for pair in found)
+
+
+def test_phase_check_is_absent_for_one_vocal(tmp_path):
+    write_inputs(tmp_path)
+    assert "phase_check" not in render(load_config(write_config(tmp_path)), tmp_path)["report"]
+
+
+def test_phase_check_lag_says_how_late_the_second_track_is():
+    from cover_mix import PHASE_RATE, phase_check
+    rng = np.random.default_rng(5)
+    lead = rng.standard_normal(PHASE_RATE * 4).astype(np.float32)
+    late = np.concatenate((np.zeros(18, np.float32), -lead))[: PHASE_RATE * 3]   # 3 ms late, flipped
+    probes = {"lead": lead, "late": late, "noise": rng.standard_normal(PHASE_RATE * 5).astype(np.float32)}
+    (w,) = phase_check(probes)["warnings"]
+    assert w["tracks"] == ["lead", "late"]
+    assert w["lag_ms"] == 3.0
+    assert w["correlation"] < -0.99
+    (back,) = phase_check({"late": late, "lead": lead})["warnings"]
+    assert back["lag_ms"] == -3.0
+    assert phase_check({"lead": lead, "short": lead[:100]})["warnings"] == []
+
+
+def test_phase_report_line_names_the_late_track():
+    from cover_mix import _phase_line
+    w = {"tracks": ["lead", "dbl"], "correlation": -0.98, "lag_ms": 3.0,
+         "kind": "anti-correlated: possibly a polarity-flipped copy"}
+    assert _phase_line(w) == ("Phase check: lead / dbl r=-0.98, dbl 3.0 ms late "
+                              "(anti-correlated: possibly a polarity-flipped copy)")
+    assert "dbl 1.5 ms early" in _phase_line({**w, "lag_ms": -1.5})
+    assert ", aligned (" in _phase_line({**w, "lag_ms": 0.0})

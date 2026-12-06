@@ -37,13 +37,14 @@ import math
 import re
 import subprocess
 import sys
+from math import gcd
 from pathlib import Path
 
 import numpy as np
 import pyloudnorm as pyln
 import soundfile as sf
-from scipy import ndimage
-from scipy.signal import butter, sosfilt
+from scipy import fft, ndimage
+from scipy.signal import butter, resample_poly, sosfilt
 
 from _cover_vocals import add_into, load_raw, offset_samples, pan_track, place, placed_frames
 from _dsp import brickwall_limit, linked_gain, worst_channel_true_peak_dbfs
@@ -556,8 +557,69 @@ def _lufs_or_none(x: np.ndarray, sr: int) -> float | None:
     return round(loudness, 2) if np.isfinite(loudness) else None
 
 
+PHASE_RATE = 6000                    # probe rate for the phase check
+PHASE_MAX_LAG_MS = 10.0
+PHASE_WARN = 0.4
+
+
+def phase_check(probes: dict) -> dict:
+    """Warn about track pairs that look like copies or polarity-flipped copies.
+
+    Separately sung parts correlate weakly; a copy of a take (or the take with
+    its polarity flipped) correlates strongly within a few ms. Only warns: the
+    fix (drop the copy, offset it, flip it) is a listening decision in the mix.
+
+    Each probe is transformed once; a pair costs one inverse transform, of
+    which only the lags within PHASE_MAX_LAG_MS are kept. lag_ms is how much
+    later the second track of the pair is (negative: earlier).
+    """
+    names = list(probes)
+    max_lag = int(PHASE_MAX_LAG_MS * PHASE_RATE / 1000)
+    # zero padding of at least max_lag keeps the kept lags free of circular wrap-around
+    size = fft.next_fast_len(max(len(p) for p in probes.values()) + max_lag, real=True)
+    spectra = {k: fft.rfft(p, size) for k, p in probes.items()}
+    warnings = []
+    for i, a_name in enumerate(names):
+        for b_name in names[i + 1:]:
+            a, b = probes[a_name], probes[b_name]
+            n = min(len(a), len(b))
+            norm = math.sqrt(float(np.dot(a[:n], a[:n])) * float(np.dot(b[:n], b[:n])))
+            if n <= 2 * max_lag or norm == 0:
+                continue
+            # cc[l] = sum_i b[i + l] * a[i]: positive l means b is late
+            cc = fft.irfft(spectra[b_name] * np.conj(spectra[a_name]), size)
+            window = np.concatenate((cc[-max_lag:], cc[:max_lag + 1])) / norm
+            k = int(np.argmax(np.abs(window)))
+            r = float(window[k])
+            if abs(r) >= PHASE_WARN:
+                warnings.append({
+                    "tracks": [a_name, b_name], "correlation": round(r, 3),
+                    "lag_ms": round((k - max_lag) * 1000 / PHASE_RATE, 2),
+                    "kind": ("correlated: possibly a copy of the same take" if r > 0 else
+                             "anti-correlated: possibly a polarity-flipped copy")})
+    return {"method": f"mono downmix at {PHASE_RATE} Hz, normalized cross-correlation within "
+                      f"+/-{PHASE_MAX_LAG_MS:g} ms, warn at |r| >= {PHASE_WARN}; lag_ms is how "
+                      "much later the second track is",
+            "warnings": warnings,
+            "note": "Warnings only; nothing is changed. Separate performances rarely exceed "
+                    "the threshold. Check flagged pairs by listening in the full mix."}
+
+
+def _phase_line(w: dict) -> str:
+    """One report.txt line per phase_check warning."""
+    first, second = w["tracks"]
+    lag = w["lag_ms"]
+    when = "aligned" if lag == 0 else f"{second} {abs(lag):.1f} ms {'late' if lag > 0 else 'early'}"
+    return f"Phase check: {first} / {second} r={w['correlation']:+.2f}, {when} ({w['kind']})"
+
+
+def _phase_probe(x: np.ndarray, sr: int) -> np.ndarray:
+    g = gcd(sr, PHASE_RATE)
+    return resample_poly(x.sum(axis=1, dtype=np.float32), PHASE_RATE // g, sr // g)
+
+
 def _group_bus(name: str, tracks: list, group: dict, sr: int, base_dir: Path,
-               global_offset_ms: float) -> tuple[np.ndarray, dict, dict]:
+               global_offset_ms: float, probes: dict | None = None) -> tuple[np.ndarray, dict, dict]:
     """Sum a group's tracks and trim the sum to REFERENCE_LUFS (the chain's input level).
 
     trim "group": one gain for the sum, so the recorded balance between the
@@ -575,6 +637,8 @@ def _group_bus(name: str, tracks: list, group: dict, sr: int, base_dir: Path,
         except ValueError as exc:
             raise ValueError(f"{where}: {exc}") from None
         x = pan_track(raw, t["pan"])
+        if probes is not None:
+            probes[t["name"]] = _phase_probe(x, sr)
         info.update(group=t["group"], start_sample=offset, pan=t["pan"], gain_db=t["gain_db"])
         if group["trim"] == "per_track":
             try:
@@ -702,8 +766,9 @@ def render(config: dict, base_dir: Path) -> dict:
     tracks, groups = vocal_plan(config)
     global_ms = config["inputs"]["vocal_offset_ms"]
     members = {g: [t for t in tracks if t["group"] == g] for g in groups}
+    probes = {} if len(tracks) > 1 else None
     lead, track_infos, lead_bus = _group_bus("lead", members["lead"], groups["lead"], sr, base_dir,
-                                            global_ms)
+                                            global_ms, probes)
     group_reports = {"lead": _group_report(members["lead"], lead_bus)}
     backing, b_info = _load((base_dir / config["inputs"]["backing"]).resolve(), sr)
     backing = _trim(backing, sr, b_info)
@@ -730,7 +795,7 @@ def render(config: dict, base_dir: Path) -> dict:
         if name == "lead":
             continue
         g = groups[name]
-        bus, infos, bus_info = _group_bus(name, members[name], g, sr, base_dir, global_ms)
+        bus, infos, bus_info = _group_bus(name, members[name], g, sr, base_dir, global_ms, probes)
         track_infos.update(infos)
         group_reports[name] = _group_report(members[name], bus_info)
         bus = _pad_to(_chain(bus, sr, g, group_reports[name]), n)
@@ -771,6 +836,8 @@ def render(config: dict, base_dir: Path) -> dict:
         + "; sends excluded; channels summed")
     if others is not None:
         report["vocal_masking"] = _others_view(masking_map(lead, others, sr, both_active=True))
+    if probes:
+        report["phase_check"] = phase_check(probes)
     if "vocals" in config["inputs"]:
         report["inputs"] = {"vocals": track_infos, "backing": b_info}
         report["vocal_groups"] = group_reports
@@ -876,6 +943,7 @@ def _text_summary(report: dict, run_dir: Path) -> str:
     for e in mk["events"][:5]:
         lines.append(f"  {e['start_s']:.1f}-{e['end_s']:.1f} s  {e['band_low_hz']:.0f}-"
                      f"{e['band_high_hz']:.0f} Hz  gap mean {e['mean_gap_db']:+.1f} dB")
+    lines.extend(_phase_line(w) for w in report.get("phase_check", {}).get("warnings", []))
     vm = report.get("vocal_masking")
     if vm:
         lines.append(f"Vocal masking (other vocals over the lead): {vm['event_count']} event(s); "

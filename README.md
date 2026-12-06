@@ -128,6 +128,11 @@ group uses the `vocal` section; other groups are defined in `vocal_groups`.
 - `backing.duck.key: "all_vocals"` lets any vocal trigger the backing duck.
 - With two or more groups, the run adds `stems/<group>.wav` and a second
   masking map, `vocal_masking`, for places where other vocals cover the lead.
+- With two or more tracks, the report's `phase_check` warns about pairs that
+  look like a copy of one take or a polarity-flipped copy (correlation
+  |r| >= 0.4 within 10 ms, with how late the second track is). Nothing is
+  changed: whether to drop, offset or flip a track is decided by listening in
+  the full mix.
 
 ### What the chain does
 

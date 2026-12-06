@@ -179,7 +179,10 @@ and peaked at about 2.6 GB of private (committed) memory; 16 tracks in 2
 groups took 232-404 s and 3.6 GB; 8 groups of one track each took 363-462 s
 and 4.4 GB. The peak working set read about 2.1 GB in all three runs.
 Memory grows mainly with the number of groups. Each track also costs about
-6 s for its reported loudness (`level_lufs`) in `group` trim mode.
+6 s for its reported loudness (`level_lufs`) in `group` trim mode. The
+`phase_check` added afterwards was timed on its own (same laptop, 4-minute
+noise tracks): about 1 s per track for its probe and 12.5 s for the 120 pairs
+of 16 tracks, about 33 s and 0.2 GB in all; the runs above do not include it.
 
 ### Observations carried over from upstream sessions
 
@@ -202,8 +205,9 @@ evidence about vocals.
 - **Judge polarity and timing in the full mix, not on one track.** Aligning a
   layer on the close microphone alone picked the polarity opposite to the one
   that reinforced the full kit. When a "double" is a copy or a processed
-  version of the lead, check its polarity and offset against the whole mix;
-  `cover_mix` does not detect this. (Upstream `docs/knowledge.md`, commit
+  version of the lead, check its polarity and offset against the whole mix.
+  `cover_mix` warns about such pairs (`phase_check` in the report) but
+  changes nothing. (Upstream `docs/knowledge.md`, commit
   2402530.)
 - **Deliver audition clips where the listener is.** Send loudness-matched,
   lossless clips (for example FLAC to a phone) and reveal which clip is which
