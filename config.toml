@@ -1,38 +1,6 @@
-# music-studio-agent pipeline configuration
-# All tools read this file from the project root directory.
-
-[gain]
-
-# Per-clip mode (apply_gain --per-clip):
-# Clips keep their original levels by default. Only with --normalize is each
-# clip normalized to this LUFS level before assembly (use it to correct
-# identified accidental recording-level differences). The resolved value is
-# stored in the operation record, so replay does not depend on this file.
-per_clip_target_lufs = -18.0
-
-# Per-channel mode (apply_gain --per-channel):
-# Default preset when no --preset flag is given.
-# Available: stem (-18 LUFS), premix (-18 LUFS / -3 dBTP), spotify (-14 LUFS),
-#            apple (-16 LUFS), broadcast (-23 LUFS)
-per_channel_preset = "stem"
-
-
-[align]
-# Maximum search range for delay detection in milliseconds.
-# 20ms = ~6.9m at 343 m/s — more than enough for any studio mic placement.
-max_delay_ms = 20.0
-
-# Length of the active audio segment used for cross-correlation.
-# 10 seconds is well above the minimum needed for reliable results.
-segment_duration_sec = 10.0
-
-# Minimum absolute peak correlation required before align_phase writes an
-# aligned stem (CLI: --min-correlation). Below it the delay estimate is
-# unreliable; distant room/overhead pairs commonly fall under it.
-min_correlation = 0.3
-
+# music-studio-agent configuration
+# Tools read this file from the project root directory.
 
 [analyze]
 # Default target LUFS used by analyze.py for the recommended_gain_db field.
-# Matches the stem-level target used elsewhere in the pipeline.
 default_target_lufs = -18.0

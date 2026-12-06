@@ -74,7 +74,6 @@ def _command_lines(text: str) -> list[str]:
 def _known_names() -> str:
     """All names a --preset/--style/--format value may legitimately refer to."""
     names = [p.stem for p in (TOOLS_DIR / "presets").glob("*.json")]
-    names += [p.stem for p in (TOOLS_DIR / "style_profiles").glob("*.json")]
     names += [p.stem for p in (TOOLS_DIR / "irs").glob("*.wav")]
     sources = "\n".join(p.read_text(encoding="utf-8") for p in TOOLS_DIR.glob("*.py"))
     return "\n".join(names) + "\n" + sources

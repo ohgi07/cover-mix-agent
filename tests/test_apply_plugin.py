@@ -19,7 +19,6 @@ import soundfile as sf
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "tools"))
 
 import apply_plugin as ap  # noqa: E402
-from replay_chain import _run_recorded  # noqa: E402
 
 SR = 48000
 
@@ -103,16 +102,6 @@ def test_tail_padding_and_unknown_parameter(tmp_path, bundle):
     assert sf.info(report["output"]).frames == SR + SR // 2
     with pytest.raises(ValueError, match="Unknown plugin parameters"):
         ap.apply_plugin(src, tmp_path / "out", bundle, params={"drive": 1.0})
-
-
-def test_replay_verifies_and_detects_changed_plugin_bundle(tmp_path, bundle):
-    src = _stem(tmp_path)
-    report = ap.apply_plugin(src, tmp_path / "out", bundle, params={"gain_db": -3.0})
-    op = json.loads(Path(report["output"]).with_suffix(".operation.json").read_text())
-    _run_recorded(op)  # same plugin bundle: hash matches, output reinstalled
-    (bundle / "Contents" / "binary").write_bytes(b"v2")  # plugin updated
-    with pytest.raises(ValueError, match="dependency changed"):
-        _run_recorded(op)
 
 
 @pytest.mark.skipif(not os.environ.get("MUSIC_MIX_TEST_VST3"), reason="set MUSIC_MIX_TEST_VST3 to a plugin")

@@ -1,8 +1,7 @@
 """Time-local masking map for one lead vocal over one stereo backing track.
 
 Answers "where, in which band and by how much is the vocal buried at the
-levels it will actually be mixed at?". Unlike detect_masking.py, nothing is
-normalized: the inputs are compared exactly as they will be summed (pass the
+levels it will actually be mixed at?". Nothing is normalized: the inputs are compared exactly as they will be summed (pass the
 fader offsets with --vocal-gain-db / --backing-gain-db, or analyze already
 processed stems). A mono vocal is treated as centre-panned at constant power.
 

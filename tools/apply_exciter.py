@@ -42,12 +42,6 @@ PRESETS: dict[str, dict] = {
         "drive": 1.5,
         "mix": 0.12,
     },
-    "exciter_acoustic_guitar": {
-        "description": "Sparkle on acoustic guitar — pick attack + body",
-        "hp_hz": 5000,
-        "drive": 1.8,
-        "mix": 0.15,
-    },
     "exciter_dull_mix": {
         "description": "Last-resort revival for a dull mix",
         "hp_hz": 7000,

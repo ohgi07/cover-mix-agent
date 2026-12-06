@@ -8,8 +8,8 @@ bundle, the full parameter snapshot after setting values, and the plugin's
 raw state saved next to the output, so the call can be replayed and audited.
 
 Limits: plugins that report latency incorrectly, use randomness or
-time-dependent modulation, or depend on host tempo will not replay
-bit-identically; replay then reports a hash mismatch instead of overwriting.
+time-dependent modulation, or depend on host tempo do not render
+bit-identically twice; compare the recorded output hashes to see it.
 Ableton's own devices (EQ Eight, Glue Compressor, ...) are not plugins and
 cannot be hosted here. Use --list-params to see the parameter names.
 """

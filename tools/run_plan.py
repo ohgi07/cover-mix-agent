@@ -9,16 +9,15 @@ Plan file (JSON):
 
   {
     "schema_version": 1,
-    "vars": {"session": "output/song"},
+    "vars": {"song": "covers/song"},
     "steps": [
-      {"id": "analyze", "tool": "batch_analyze", "args": ["${session}", "--workers", "8"]},
-      {"id": "kick-eq", "tool": "apply_eq",
-       "foreach": "${session}/tracks/KICK*/assembled.wav", "parallel": 4,
-       "args": ["${file}", "--preset", "kick_in", "--output-dir", "${dir}"]},
-      {"id": "render", "tool": "render_mix",
-       "args": ["${session}/mix_config.json", "--render", "--stems"]},
+      {"id": "analyze", "tool": "analyze",
+       "args": ["${song}/vocal.wav", "--output-dir", "${song}/analysis"]},
+      {"id": "render", "tool": "cover_mix", "args": ["${song}/cover.json"]},
+      {"id": "takes", "tool": "analyze", "foreach": "${song}/takes/*.wav", "parallel": 4,
+       "args": ["${file}", "--output-dir", "${dir}/${stem}"]},
       {"id": "codec", "tool": "codec_roundtrip", "allow_exit_codes": [0, 1],
-       "args": ["${session}/masters/master_spotify.wav", "--output-dir", "${session}/codec"]}
+       "args": ["${song}/runs/001-abcd1234/mix.wav", "--output-dir", "${song}/codec"]}
     ]
   }
 

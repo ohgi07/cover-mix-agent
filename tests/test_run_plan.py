@@ -53,7 +53,7 @@ def test_foreach_parallel_runs_tool_per_file_and_writes_run_log(tmp_path):
 def test_dry_run_executes_nothing(tmp_path, capsys):
     session = _session(tmp_path)
     plan = _write_plan(tmp_path, [{"tool": "apply_eq", "foreach": "${s}/tracks/*/assembled.wav",
-                                   "args": ["${file}", "--preset", "kick_in", "--output-dir", "${dir}"]}],
+                                   "args": ["${file}", "--preset", "eq_vocal_lead_pop_cut", "--output-dir", "${dir}"]}],
                        {"s": str(session)})
     report = run_plan(plan, dry_run=True)
     assert report["status"] == "planned" and len(report["steps"][0]["commands"]) == 3

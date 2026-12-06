@@ -27,16 +27,14 @@ input's sample rate and frame count.
 
 Two output modes:
   Insert (default): dry + wet signal mixed to output. Use for inline per-track reverb.
-  Send (--send):    wet only output. Use to generate a reverb return bus that
-                    render_mix.py can mix alongside the dry track.
+  Send (--send):    wet only output. Use to generate a reverb return to mix
+                    alongside the dry track.
 
-Pre-delay keeps the direct transient clean before the reverb tail kicks in — essential
-for punch on snare and drums.
+Pre-delay keeps the consonants of a vocal clear before the reverb tail starts.
 
 Usage:
-  # snare plate (algorithmic)
-  python apply_reverb.py output/<session>/SN\\ TOP/assembled_eq_comp.wav \\
-      --preset snare_plate --output-dir output/<session>/SN\\ TOP
+  # vocal plate as a send (algorithmic)
+  python apply_reverb.py vocal.wav --preset vocal_plate --send --output-dir DIR
 
   # large hall via impulse response (convolution)
   python apply_reverb.py input.wav --ir irs/concert_hall.wav \\
@@ -57,68 +55,6 @@ from _recall import record_operation
 
 
 PRESETS: dict[str, dict] = {
-    "snare_plate": {
-        "description": "Plate reverb for snare — pre-delay preserves punch, adds size",
-        "notes": "15ms pre-delay keeps snare crack tight before reverb kicks in. HP at 500Hz removes low-mid mud from the reverb return — critical for punch. LP at 6kHz smooths harshness. Decay ~0.8s (room_size=0.5) works for modern rock; go to 0.65 for more size.",
-        "room_size": 0.50,
-        "damping": 0.30,
-        "width": 1.0,
-        "pre_delay_ms": 15.0,
-        "wet": 0.22,
-        "dry": 1.0,
-        "hp_hz": 500,
-        "lp_hz": 6000,
-    },
-    "snare_plate_big": {
-        "description": "Bigger plate for rock snare — more size, classic sound",
-        "notes": "Longer decay (room_size=0.65 ≈ 1.2s), 20ms pre-delay. Use when snare needs to fill the room more. Still tight enough for 120-140 BPM rock.",
-        "room_size": 0.65,
-        "damping": 0.25,
-        "width": 1.0,
-        "pre_delay_ms": 20.0,
-        "wet": 0.25,
-        "dry": 1.0,
-        "hp_hz": 450,
-        "lp_hz": 6000,
-    },
-    "room_drums": {
-        "description": "Short room ambience for drums — glues kit in an acoustic space",
-        "notes": "Small room, high damping. Adds cohesion between kick/snare/OH without audible reverb tail. HP at 300Hz critical — low-end in reverb kills punch.",
-        "room_size": 0.28,
-        "damping": 0.60,
-        "width": 0.80,
-        "pre_delay_ms": 8.0,
-        "wet": 0.12,
-        "dry": 1.0,
-        "hp_hz": 300,
-        "lp_hz": 6000,
-    },
-    "guitar_room": {
-        "description": "Small room for electric guitar — depth without wash",
-        "notes": "Medium room with pre-delay to keep the pick attack tight. Subtle wet level — guitars in a dense rock mix need space, not wash.",
-        "room_size": 0.45,
-        "damping": 0.50,
-        "width": 0.85,
-        "pre_delay_ms": 20.0,
-        "wet": 0.18,
-        "dry": 1.0,
-        "hp_hz": 150,
-        "lp_hz": 8000,
-    },
-    "snare_gated": {
-        "description": "Gated plate reverb — classic 80s/rock snare, maximum punch",
-        "notes": "Long decay (room_size=0.7 ≈ 1.8s) cut by a gate: hold=300ms, release=70ms. Result: snare has presence and size but reverb tail vanishes before the next hit. Use when snare sounds thin but straight plate washes too much.",
-        "room_size": 0.70,
-        "damping": 0.20,
-        "width": 1.0,
-        "pre_delay_ms": 15.0,
-        "wet": 0.30,
-        "dry": 1.0,
-        "hp_hz": 400,
-        "lp_hz": 6000,
-        "gate_hold_ms": 300.0,
-        "gate_release_ms": 70.0,
-    },
     "hall_ambient": {
         "description": "Large hall — subtle depth, best as send on mix bus or vocals",
         "notes": "Long pre-delay (50ms) keeps sources clear. Low wet level (10%) — use sparingly in rock or it washes out the attack.",

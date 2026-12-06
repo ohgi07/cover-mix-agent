@@ -55,18 +55,6 @@ class TestWorstChannelTruePeak:
         assert tp_nch == pytest.approx(tp_chn)
         assert tp_nch == pytest.approx(tp_mono)  # the loud channel dominates
 
-    def test_mix_health_uses_worst_channel(self):
-        """mix_health's loudness section must report the hard-panned peak,
-        not the 6-dB-quieter monosum value."""
-        from mix_health import _loudness_section
-
-        data = self._hard_panned()
-        mono = data.mean(axis=1)
-        section = _loudness_section(mono, data, SR, lufs_target=-14.0, tp_ceiling=-1.0)
-        # Hard-panned full-scale sine -> true peak near 0 dBTP, well above the
-        # ~-6 dBTP the monosum would have reported.
-        assert section["true_peak_dbtp"] > -2.0
-
 
 # ---------------------------------------------------------------------------
 # Bug: _grade_range returned severity 0.0 for every in-range value, so the
@@ -74,46 +62,9 @@ class TestWorstChannelTruePeak:
 # Fix: severity rises from 0 at the centre to 1 at either edge.
 # ---------------------------------------------------------------------------
 
-class TestRangeBorderline:
-    def test_center_is_low_severity(self):
-        from style_check import _grade_range
-
-        verdict, sev = _grade_range(9.5, 9.0, 7.0, 12.0)  # centre of [7,12]
-        assert verdict == "GREEN"
-        assert sev < 0.2
-
-    def test_near_edge_is_borderline(self):
-        from style_check import _grade_range
-
-        verdict, sev = _grade_range(11.5, 9.0, 7.0, 12.0)  # near upper edge
-        assert verdict == "GREEN"
-        assert sev >= 0.7   # borderline flag would now fire
-
-    def test_outside_range_is_yellow_or_red(self):
-        from style_check import _grade_range
-
-        assert _grade_range(6.5, 9.0, 7.0, 12.0)[0] in ("YELLOW", "RED")
-
 
 # ---------------------------------------------------------------------------
 # Bug: build_chain._basename returned None for a bare filename (no separator),
 # dropping that step from the topo-sort join key and risking wrong ordering.
 # Fix: Path(p).name handles bare names too.
 # ---------------------------------------------------------------------------
-
-class TestBuildChainBasename:
-    def test_bare_filename_joins_in_topo_sort(self):
-        import build_chain
-
-        # _basename is a closure inside _topo_sort_chain; exercise it via a
-        # two-step chain where the predecessor's output is a BARE filename
-        # (no path separator) — the case that previously returned None and
-        # dropped the join. Pass the steps reversed so correct ordering can
-        # only come from the dependency edge, not input order.
-        steps = [
-            {"tool": "eq", "input": "assembled.wav", "output": "assembled_eq.wav"},
-            {"tool": "gain", "input": "session.json:KICK", "output": "assembled.wav"},
-        ]
-        ordered = build_chain._topo_sort_chain(steps)
-        tools = [s["tool"] for s in ordered]
-        assert tools.index("gain") < tools.index("eq")

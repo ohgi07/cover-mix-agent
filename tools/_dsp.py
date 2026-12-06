@@ -1,11 +1,9 @@
-"""Shared low-level DSP helpers used across the mix/master tools.
+"""Shared low-level DSP helpers used across the mix, analysis and delivery tools.
 
-Kept dependency-light (numpy + scipy only) so the analysis and health tools
-can import it without pulling in heavy plotting/ML dependencies. The canonical
-true-peak measurement lives here so it cannot drift between tools — previously
-each of analyze / mix_health / master_health carried its own copy, and one of
-them measured the true peak on the L+R monosum, which let a hard-panned
-inter-sample peak slip past the master gate (~6 dB underestimate).
+Kept dependency-light (numpy + scipy only). The canonical true-peak
+measurement lives here so it cannot drift between tools. It is measured per
+channel, never on the L+R monosum, which would let a hard-panned inter-sample
+peak slip past a ceiling (~6 dB underestimate).
 """
 
 from __future__ import annotations

@@ -43,65 +43,11 @@ def _cli(script, *args):
 
 # 1. Transient shaping ---------------------------------------------------------
 
-def _kick(amp):
-    t = np.arange(int(0.4 * SR)) / SR
-    x = np.zeros(SR)
-    x[SR // 4:SR // 4 + len(t)] = amp * np.sin(2 * np.pi * 90 * t) * np.exp(-t / 0.06)
-    return x
-
-
-def test_transient_gain_is_level_independent_and_bounded():
-    from apply_transient import apply_transient
-    on = SR // 4
-    attack = slice(on, on + int(0.004 * SR))
-    sustain = slice(on + int(0.12 * SR), on + int(0.3 * SR))
-    measured = []
-    for amp in (0.8, 0.08):
-        x = _kick(amp)
-        y = apply_transient(x, SR, 6.0, -8.0)
-        measured.append((20 * np.log10(_rms(y[attack]) / _rms(x[attack])),
-                         20 * np.log10(_rms(y[sustain]) / _rms(x[sustain]))))
-        mask = np.abs(x) > 1e-4
-        gain_db = 20 * np.log10(np.abs(y[mask] / x[mask]))
-        assert gain_db.max() <= 6.0 + 1e-6 and gain_db.min() >= -8.0 - 1e-6
-    assert measured[0] == pytest.approx(measured[1], abs=0.1)
-    assert measured[0][0] > 4.0 and measured[0][1] < -6.0
-
-
-def test_transient_cli_records_preset_and_explicit_zero_wins(tmp_path):
-    src = _write(tmp_path / "kick.wav", _kick(0.5))
-    _cli("apply_transient.py", src, "--preset", "transient_kick_punch",
-         "--attack", "0", "--output-dir", tmp_path / "out")
-    report = json.loads((tmp_path / "out" / "transient_report.json").read_text())
-    assert report["preset"] == "transient_kick_punch"
-    assert report["attack_db"] == 0.0
-    assert report["sustain_db"] == -2.0
-
 
 # 2. Sub-harmonic synthesis ---------------------------------------------------
 
-def test_subharm_harmonic_path_is_mostly_second_and_third_harmonic():
-    from apply_subharm import _harmonics
-    x = _sine(50, 0.5, 3.0)
-    h = _harmonics(x, SR, 40.0, 80.0, 80.0, 200.0, 1.8)[SR:2 * SR]
-    leak = _amp(h, 50)
-    assert _amp(h, 100) > 10 * leak
-    assert _amp(h, 150) > 10 * leak
-
 
 # 3. Gate retrigger -----------------------------------------------------------
-
-def test_gate_retrigger_during_release_does_not_dip():
-    from apply_gate import _gate_gain_envelope
-    x = np.zeros(SR // 2)
-    x[:int(0.05 * SR)] = 0.5
-    retrigger = int(0.10 * SR)
-    x[retrigger:retrigger + int(0.05 * SR)] = 0.5
-    gain = _gate_gain_envelope(x, SR, threshold_db=-30, range_db=-40, attack_ms=10,
-                               hold_ms=20, release_ms=100, hysteresis_db=6, rms_window_ms=5)
-    window = gain[retrigger - int(0.005 * SR):retrigger + int(0.02 * SR)]
-    assert gain[retrigger - int(0.005 * SR)] < 0.95  # retriggered from the release ramp
-    assert np.diff(window).min() > -1e-3
 
 
 # 4. Stereo-linked compression -----------------------------------------------
@@ -120,17 +66,6 @@ def test_compression_is_stereo_linked(tmp_path):
     x = _unbalanced_stereo()
     src = _write(tmp_path / "in.wav", x)
     rep = apply_compression(src, tmp_path / "out", -20, 4, 1, 50, makeup_db=0.0)
-    left, right = _channel_gain_db(sf.read(rep["output"])[0], x)
-    assert left < -6
-    assert right == pytest.approx(left, abs=0.2)
-
-
-def test_multiband_compression_is_stereo_linked(tmp_path):
-    from apply_multiband_comp import apply_multiband_comp
-    x = _unbalanced_stereo()
-    src = _write(tmp_path / "in.wav", x)
-    band = {"threshold_db": -20, "ratio": 4, "attack_ms": 1, "release_ms": 50}
-    rep = apply_multiband_comp(src, tmp_path / "out", 200, 3000, band, band, band, force=True)
     left, right = _channel_gain_db(sf.read(rep["output"])[0], x)
     assert left < -6
     assert right == pytest.approx(left, abs=0.2)
@@ -155,11 +90,6 @@ def _run_comp(src, out):
     return apply_compression(src, out, -20, 2, 10, 100, makeup_db=6)
 
 
-def _run_gate(src, out):
-    from apply_gate import apply_gate
-    return apply_gate(src, out, -60, -40, 1, 50, 50)
-
-
 def _run_sat(src, out):
     from apply_saturation import apply_saturation
     return apply_saturation(src, out, mode="tape", drive=0.3, mix=0.5)
@@ -175,41 +105,13 @@ def _run_reverb(src, out):
     return apply_reverb(src, out, wet=0.5)
 
 
-def _run_amp(src, out):
-    from apply_amp import apply_amp
-    return apply_amp(src, out, hp_hz=None, lp_hz=None, low_shelf_hz=None, mid_hz=None)
-
-
 def _run_exciter(src, out):
     from apply_exciter import apply_exciter
     return apply_exciter(src, out, 5000, 1.5, 0.3, force=True)
 
 
-def _run_haas(src, out):
-    from apply_haas import apply_haas
-    return apply_haas(src, out, 10.0, force=True)
-
-
-def _run_subharm(src, out):
-    from apply_subharm import apply_subharm
-    return apply_subharm(src, out, 40, 80, 80, 200, 1.8, 0.2, force=True)
-
-
-def _run_mb(src, out):
-    from apply_multiband_comp import apply_multiband_comp
-    band = {"threshold_db": -10, "ratio": 2, "attack_ms": 10, "release_ms": 100, "makeup_db": 6}
-    return apply_multiband_comp(src, out, 200, 3000, band, band, band, force=True)
-
-
-def _run_octaver(src, out):
-    from apply_octaver import apply_octaver
-    out.mkdir(parents=True, exist_ok=True)
-    return apply_octaver(src, out / "oct.wav")
-
-
-@pytest.mark.parametrize("run", [_run_eq, _run_comp, _run_gate, _run_sat, _run_delay,
-                                 _run_reverb, _run_amp, _run_exciter, _run_haas,
-                                 _run_subharm, _run_mb, _run_octaver])
+@pytest.mark.parametrize("run", [_run_eq, _run_comp, _run_sat, _run_delay,
+                                 _run_reverb, _run_exciter])
 def test_processors_keep_float_overs_and_report_them(tmp_path, run):
     src, in_peak = _hot(tmp_path)
     report = run(src, tmp_path / "out")
@@ -220,24 +122,6 @@ def test_processors_keep_float_overs_and_report_them(tmp_path, run):
     assert report["output_peak_dbfs"] == pytest.approx(20 * np.log10(peak), abs=0.06)
 
 
-def test_level_notes_has_no_gain_step_at_range_boundaries(tmp_path):
-    from level_notes import level_notes
-    x = np.zeros(4 * SR)
-    for onset in np.arange(1.2, 2.8, 0.25):
-        i = int(onset * SR)
-        n = np.arange(int(0.1 * SR))
-        x[i:i + len(n)] = (0.3 if int(onset * 4) % 2 else 1.4) * np.sin(2 * np.pi * 110 * n / SR)
-    x += 0.01 * np.sin(2 * np.pi * 55 * np.arange(len(x)) / SR)
-    y, report = level_notes(x, SR, 1.0, 3.0, target_peak_db=3.0, quiet_threshold_db=0.0)
-    assert report["notes_boosted"] > 0
-    outside = np.ones(len(x), bool)
-    outside[SR:3 * SR] = False
-    np.testing.assert_array_equal(y[outside], x[outside])
-    # Notes are only ever lifted: no segment-wide rescale (gain step) inside.
-    assert np.all(np.abs(y) >= np.abs(x) - 1e-12)
-    assert report["output_exceeds_0dbfs"] is True
-
-
 # 6. Saturation DC / amp oversampled tube --------------------------------------
 
 @pytest.mark.parametrize("oversample", [1, 4])
@@ -246,15 +130,6 @@ def test_tube_saturation_has_no_dc(tmp_path, oversample):
     src = _write(tmp_path / "in.wav", _sine(100, 0.5))
     rep = apply_saturation(src, tmp_path / "out", mode="tube", drive=0.8, asymmetry=1.0,
                            oversample=oversample)
-    y = sf.read(rep["output"])[0][SR // 2:]
-    assert abs(np.mean(y)) < 0.002 * _rms(y)
-
-
-def test_amp_tube_stage_has_no_dc(tmp_path):
-    from apply_amp import apply_amp
-    src = _write(tmp_path / "in.wav", _sine(100, 0.5))
-    rep = apply_amp(src, tmp_path / "out", drive=0.8, asymmetry=1.0, hp_hz=None, lp_hz=None,
-                    low_shelf_hz=None, mid_hz=None)
     y = sf.read(rep["output"])[0][SR // 2:]
     assert abs(np.mean(y)) < 0.002 * _rms(y)
 
@@ -281,7 +156,7 @@ def _pink(seconds=4.0):
     return 0.1 * pink / np.std(pink)
 
 
-@pytest.mark.parametrize("preset,ir", [("snare_plate", "plate_short"), ("room_drums", "room_tight"),
+@pytest.mark.parametrize("preset,ir", [("vocal_plate", "plate_short"), ("hall_ambient", "room_tight"),
                                        ("vocal_hall_wide", "hall_concert")])
 def test_reverb_engines_have_comparable_wet_level(tmp_path, preset, ir):
     from apply_reverb import PRESETS, apply_reverb
@@ -317,11 +192,11 @@ def test_saturation_cli_flag_beats_preset(tmp_path):
 
 def test_delay_cli_flag_beats_preset(tmp_path):
     src = _write(tmp_path / "in.wav", _sine(100, 0.3))
-    _cli("apply_delay.py", src, "--output-dir", tmp_path, "--preset", "delay_slapback_snare",
+    _cli("apply_delay.py", src, "--output-dir", tmp_path, "--preset", "delay_pingpong_send",
          "--mix", "0.5", "--feedback", "0.2")
     settings = json.loads((tmp_path / "delay_report.json").read_text())["settings"]
     assert settings["mix"] == 0.5 and settings["feedback"] == 0.2
-    assert settings["delay_ms"] == 80
+    assert settings["delay_ms"] == 200
 
 
 # 11. Sidechain timelines must match --------------------------------------------------
@@ -387,10 +262,10 @@ def test_ir_early_reflections_reach_both_channels_early(monkeypatch, name):
 def test_eq_rejects_presets_without_filters_and_lists_only_eq(capsys):
     import apply_eq
     with pytest.raises(ValueError, match="no EQ filters"):
-        apply_eq._load_preset("comp_kick_in")
+        apply_eq._load_preset("comp_vocal_lead_pop")
     apply_eq.list_presets()
     listed = capsys.readouterr().out
-    assert "kick_in" in listed
+    assert "eq_vocal_lead_pop_cut" in listed
     assert "comp_" not in listed and "gate_" not in listed and "sat_" not in listed
 
 
