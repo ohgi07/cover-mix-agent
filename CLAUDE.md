@@ -82,6 +82,10 @@ never manufacture a quote, reviewer, or approval source to pass the check.
 
 ## Python environment
 
+On Windows with a non-UTF-8 system code page (e.g. Korean cp949), set
+`PYTHONUTF8=1` for the session; the test suite reads reports without an
+explicit encoding and fails otherwise.
+
 The project uses the `music-mix-agent` conda environment. **Prefer activating
 the env once at session start and using plain `python` from then on** — every
 `conda run -n music-mix-agent python` call pays ~1.5–2 s of conda resolution
@@ -148,6 +152,9 @@ python tools/batch_analyze.py output/<session> --workers 8
 | `tools/apply_plugin.py` | Process a stem through an external VST3 (or macOS AU) plugin via pedalboard: optional saved state, parameters by name, offline render with the plugin's reported latency compensated, dry/wet `--mix`, `--tail-sec` padding for reverb/delay tails, float output. Records plugin path, identity/version, binary or bundle hash, full parameter snapshot and the raw state (`<output>.plugin_state.bin`); a changed plugin binary fails replay, nondeterministic plugins show as hash mismatches. Ableton's built-in devices are not plugins and cannot be hosted. | `<file> --plugin PATH.vst3 --output-dir DIR [--plugin-name NAME] [--params params.json] [--param NAME=VALUE]... [--state FILE] [--mix 0-1] [--tail-sec S] [--suffix NAME]` or `--plugin PATH --list-params` |
 | `tools/run_plan.py` | Run a declarative JSON plan of tool steps instead of an ad-hoc driver script: `vars` with `${name}` expansion (`--var` overrides), per-file `foreach` globs with `${file}`/`${dir}`/`${name}`/`${stem}`, `parallel` workers, `allow_exit_codes`. Only public tools/*.py run (no shell). Validates everything before running, stops at the first failing step, and writes `<plan>.run.json` (commands, exit codes, durations, plan hash, git commit) and `<plan>.run.log`. Each tool still writes its own operation records. | `plan.json [--dry-run] [--only ID]... [--from ID] [--var NAME=VALUE]...` |
 | `tools/codec_roundtrip.py` | Encode an export with the local ffmpeg (AAC 256k, Vorbis 320k, Opus 160k, MP3 320k — whichever encoders the build has), decode to float WAV and measure sample peak, 8x true peak, overs, loudness and the time of the worst peak against `--tp-ceiling`. Keeps the decoded files for a codec listening review; exit 1 when any decoded TP exceeds the ceiling. One local encoder build, not the platforms' encoders. | `master.wav --output-dir DIR [--codecs aac,vorbis,opus,mp3] [--tp-ceiling -1.0]` |
+| `tools/cover_mix.py` | **Vocal + stereo backing (cover) renderer.** One declarative JSON config with bounded settings (out-of-range or unknown keys are rejected with the setting's name). Chain: vocal offset -> trim to -20 LUFS -> HPF -> EQ -> compressor -> de-esser (self-keyed dynamic bell) -> rider (keeps K-weighted vocal-minus-backing near its median; does not move the overall balance) -> manual automation -> fader; reverb/delay sends from the post-fader vocal; backing trim -> EQ -> fader -> vocal-keyed dynamic bell duck; master EQ -> optional glue -> loudness gain -> true-peak limiter (4x verified; if limiting leaves it short of the target, pre-limiter gain rises by at most +2 dB, reported). The exported mix.wav is measured once at 8x and trimmed if it overshoots (export_trim_db). `null` bypasses a processor; `sends.delay` and `master.glue` are off unless configured. Inputs at another rate are resampled to `output.sample_rate`. Each render writes a new `runs/NNN-<hash>/` with the resolved `config.json`, 24-bit `mix.wav`, float post-fader stems, `report.json`/`report.txt` (input trims, processor activity, limiter reduction, post-fader masking map, delivery checks). Exit 1 when delivery checks fail. Listening stays pending. | `cover.json [--output-dir DIR] [--print-defaults]` |
+| `tools/cover_masking.py` | Time-local, post-fader masking map for one vocal over one stereo backing. No normalization: compares the inputs at the levels they will be summed (`--vocal-gain-db` / `--backing-gain-db`, or analyze processed stems). 100 ms frames, 1/3-octave band power, vocal-active frames only; flags cells where the backing exceeds the vocal by more than `--gap-threshold-db` in a band where the vocal has content, merged into timestamped events. Also a per-window vocal-minus-backing timeline and per-band summary. Candidates to audition, not proof of inaudibility. Outputs cover_masking.json/.txt (and .png with `--plot`). | `vocal.wav backing.wav --output-dir DIR [--vocal-gain-db N] [--backing-gain-db N] [--gap-threshold-db N] [--window-s N] [--plot]` |
+| `tools/cover_compare.py` | Compare two cover_mix runs: exact settings diff, before/after measurement deltas, and matched-loudness excerpts of both masters via prepare_audition. Default excerpt starts 1 s before the earlier run's worst masking event. Decision stays pending until listening. | `before_run after_run [--output-dir DIR] [--start S] [--duration S] [--hypothesis TEXT]` |
 | `tools/master_health.py` | Master-level scorecard, complementary to mix_health. Checks: delivery properties, loudness and 4x/8x waveform true-peak estimates, per-band phase coherence (sub-mono / top-wide), per-band M/S width profile, punch index, compression-history detection, reference-deck comparison. `--all-formats` batch mode scans `master_<format>.wav` files in the output dir and produces a cross-format scorecard. Peak safety also applies to vinyl/no-limiter formats. Codec encode/decode is unavailable; artistic metrics remain advisory. | `[master.wav] --output-dir DIR [--format spotify\|...] [--all-formats] [--reference ref1.wav ...]` |
 | `tools/bus_balance.py` | Per-bus loudness contribution report. For a `--render --stems` output, measures each `stems/stem_<bus>.wav` (float, already at its rendered level, before the master chain) and reports LUFS and peak. Marks top-level buses (the ones that actually sum into master). Use to answer "is the bass too loud vs drums?" with data, then confirm by listening. | `<mix_config.json>` |
 | `tools/level_notes.py` | Per-note volume leveling on a target time range. Detects onsets, measures each note's attack peak, applies a short 95 ms boost envelope (5 ms pre-fade + 30 ms hold + 60 ms fade-out — fits between onsets so boosts don't overlap and overshoot). Only lifts quiet notes (peak below `--quiet-threshold-db`), never reduces loud ones. No rescaling: audio outside the range is unchanged and overs stay in the float output (reported as `output_peak_dbfs` / `output_exceeds_0dbfs`). Intended for uneven slap/finger bass takes where the player swings dynamically and per-clip gain can't help (multiple notes per clip). | `<input.wav> --output <out.wav> --end SEC [--start SEC] [--target-peak-db -4] [--quiet-threshold-db -6] [--max-boost-db 15]` |
@@ -396,6 +403,35 @@ DI of a bass) — `audit_session.py` cannot see those because the source
 files differ. Compare polarity and timing alternatives against the original
 blend in context. Use `align_phase.py` only for a supported alignment hypothesis;
 a large absolute correlation alone does not justify changing timing.
+
+## Vocal + backing track (cover) workflow
+
+For one recorded lead vocal over one finished stereo backing track (karaoke/MR,
+often already mastered) use `tools/cover_mix.py` instead of the multitrack
+session tools. The backing keeps its stereo image and is never re-mastered as
+stems; the vocal is fitted to it.
+
+1. Check that both files share one timeline (same start). Set
+   `inputs.vocal_offset_ms` only for a measured latency offset.
+2. Write a minimal `cover.json` (`schema_version`, `inputs.vocal`,
+   `inputs.backing`); `python tools/cover_mix.py --print-defaults` lists every
+   setting and its default. Render the default chain as the baseline draft.
+3. Read `runs/NNN-*/report.txt`: delivery checks, input trims, compressor and
+   de-esser activity, rider spread, duck depth, limiter reduction and the
+   masking events (timestamps, band, gap). Treat masking events as places to
+   audition, not as proof the vocal is inaudible.
+4. Change one coherent group of settings per render, then run
+   `tools/cover_compare.py` on the two runs with a `--hypothesis` and review the
+   matched excerpts. Keep or revert by listening; to revert, copy the earlier
+   run's `config.json` back over `cover.json`.
+5. Typical levers: `vocal.gain_db` sets the overall balance; `vocal.rider`
+   evens out phrases; `backing.duck` frees the vocal's presence band while it
+   sings (start at the masking report's `largest_masking_band_hz`, 1-3 dB);
+   `vocal.deesser` and `vocal.eq` address timbre; sends add space.
+6. `master.target_lufs` defaults to -14 LUFS and `master.tp_ceiling_dbtp` to
+   -1 dBTP (YouTube-oriented house targets, not a platform contract). For an
+   upload, also run `tools/codec_roundtrip.py` on the final `mix.wav` and keep
+   listening review pending until a person approves the exact file.
 
 ## Workflow
 

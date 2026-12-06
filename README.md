@@ -331,6 +331,30 @@ effect improves the music.
 
 ---
 
+## Vocal + backing track (cover) mode
+
+For a recorded vocal over a finished stereo backing track (karaoke/MR), one
+JSON config drives the whole mix and master:
+
+```json
+{"schema_version": 1, "inputs": {"vocal": "vocal.wav", "backing": "mr.wav"}}
+```
+
+```bash
+python tools/cover_mix.py cover.json            # renders runs/001-<hash>/mix.wav + report
+python tools/cover_mix.py --print-defaults      # every setting and its default
+python tools/cover_compare.py runs/001-aaaa runs/002-bbbb --hypothesis "vocal too low in chorus"
+```
+
+Each render lands in a new numbered folder with the resolved config, a 24-bit
+48 kHz master at -14 LUFS / -1 dBTP by default, post-fader stems, a time-local
+masking map (where and in which band the backing covers the vocal) and delivery
+checks. `cover_compare.py` lists changed settings, metric deltas and writes
+matched-loudness excerpts for listening. See "Vocal + backing track (cover)
+workflow" in `CLAUDE.md`.
+
+On Windows with a non-UTF-8 code page (e.g. Korean), run with `PYTHONUTF8=1`.
+
 ## Project structure
 
 ```
