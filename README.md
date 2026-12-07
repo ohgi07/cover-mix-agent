@@ -25,7 +25,8 @@ delivery-review tools were kept, and the cover tools were added.
 
 - Python 3.11+
 - All dependencies in `requirements.txt` (`pedalboard>=0.9.25` provides the
-  true-peak brickwall limiter; `psola` is needed only by `apply_pitch_correct.py`)
+  true-peak brickwall limiter; `praat-parselmouth` is needed only by
+  `apply_pitch_correct.py`)
 - `ffmpeg` on the PATH for codec round-trip checks (optional but recommended
   before an upload)
 

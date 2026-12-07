@@ -406,7 +406,7 @@ class TestVocalToolkit:
         assert np.allclose(full_correction, quant)
 
         midway = _blend_pitch(orig, quant, 0.5)
-        expected = (orig + quant) / 2
+        expected = np.sqrt(orig * quant)          # halfway in cents, not in Hz
         assert np.allclose(midway, expected)
 
 

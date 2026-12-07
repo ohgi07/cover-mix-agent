@@ -6,8 +6,8 @@ pyloudnorm>=0.2
 scipy>=1.11
 # 0.9.25 adds BrickwallLimiter (true-peak lookahead, no makeup gain)
 pedalboard>=0.9.25
-# runtime dependency of apply_pitch_correct.py only
-psola
+# Praat pitch analysis and overlap-add resynthesis, used only by apply_pitch_correct.py
+praat-parselmouth>=0.4
 
 # dev / test
 pytest>=8.0
