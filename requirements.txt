@@ -6,8 +6,10 @@ pyloudnorm>=0.2
 scipy>=1.11
 # 0.9.25 adds BrickwallLimiter (true-peak lookahead, no makeup gain)
 pedalboard>=0.9.25
-# Praat pitch analysis and overlap-add resynthesis, used only by apply_pitch_correct.py
+# Praat pitch analysis and overlap-add resynthesis (apply_pitch_correct.py, vocal_notes.py)
 praat-parselmouth>=0.4
+# RMVPE pitch model on the CPU, used only by vocal_notes.py (the model file is not in the repo)
+onnxruntime>=1.17
 
 # dev / test
 pytest>=8.0

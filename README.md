@@ -26,7 +26,8 @@ delivery-review tools were kept, and the cover tools were added.
 - Python 3.11+
 - All dependencies in `requirements.txt` (`pedalboard>=0.9.25` provides the
   true-peak brickwall limiter; `praat-parselmouth` is needed only by
-  `apply_pitch_correct.py`)
+  `apply_pitch_correct.py` and `vocal_notes.py`; `onnxruntime` and the RMVPE
+  ONNX model file are needed only by `vocal_notes.py`)
 - `ffmpeg` on the PATH for codec round-trip checks (optional but recommended
   before an upload)
 
@@ -156,7 +157,7 @@ its name, so an agent cannot render something absurd by accident.
 | Purpose | Tools |
 |---|---|
 | Cover mix | `cover_mix.py`, `cover_masking.py`, `cover_compare.py` |
-| Analysis | `analyze.py`, `compare_reference.py` |
+| Analysis | `analyze.py`, `compare_reference.py`, `vocal_notes.py` (RMVPE notes) |
 | Delivery | `codec_roundtrip.py`, `review_delivery.py`, `prepare_audition.py` |
 | Single-file experiments | `apply_eq.py`, `apply_dynamic_eq.py`, `apply_compression.py`, `apply_deesser.py`, `apply_reverb.py`, `apply_delay.py`, `apply_saturation.py`, `apply_exciter.py`, `apply_pitch_correct.py`, `apply_automation.py`, `apply_plugin.py` (VST3/AU) |
 | Utilities | `run_plan.py`, `generate_irs.py` |
