@@ -149,13 +149,62 @@ group uses the `vocal` section; other groups are defined in `vocal_groups`.
 Every setting is bounded; an out-of-range or unknown setting is rejected with
 its name, so an agent cannot render something absurd by accident.
 
+### Measurement ear and improvement loop
+
+When you have the original song's separated stems (vocal and instrumental),
+`cover_assess.py` measures a render against them, section by section and
+inside time-paired phrases: vocal/backing balance, presence, masking of the
+vocal by the backing, and the dynamics and sibilance of the processed lead,
+plus tone, reverb-tail and mix-clarity values that are reported only. The
+original is the centre of a tolerance range, not a target. A value outside
+the range becomes a finding, with the settings that could address it.
+`cover_compare.py` then names a provisional leader between two assessed runs.
+The reference is `assess.json` in the song folder:
+
+```json
+{
+  "schema_version": 1,
+  "original_vocal": "original_vocals.wav",
+  "original_backing": "original_inst.wav",
+  "sections": [
+    {"name": "verse1", "start_s": 22.0, "end_s": 39.0, "key": true},
+    {"name": "chorus1", "start_s": 60.0, "end_s": 103.0, "original_extra_vocals": true}
+  ],
+  "locked_settings": ["sends.reverb.level_db"]
+}
+```
+
+```bash
+python tools/cover_assess.py covers/my-song/runs/001-aaaa    # writes assessment.json/.txt into the run
+python tools/cover_assess.py covers/my-song/runs/002-bbbb
+python tools/cover_compare.py covers/my-song/runs/001-aaaa covers/my-song/runs/002-bbbb --target balance_db/verse1 --declared-settings vocal.automation
+```
+
+Both runs need an assessment made by the same tool version from the same
+reference and inputs, and from the `mix.wav`, config.json and report.json now
+in each run folder (re-assess a run after any of them changes); otherwise the
+verdict is withheld. A section marked `original_extra_vocals` (chorus1
+above) is not compared for balance, presence or masking, so it cannot be a
+target for those metrics.
+
+On request, the agent runs a bounded improvement loop (5 iterations of one
+render each by default): each render starts from the current leader's
+settings, changes one setting group aimed at one finding, and becomes the new
+leader only when the verdict names it; a failed or rejected attempt is logged
+and its run folder kept. It ends with matched-loudness
+excerpts of the first run against the final candidate for you to listen to.
+The measurements never replace listening: every verdict stays "listening
+pending", and nothing is approved until you have heard it. The tolerances are
+heuristics calibrated on one song. `CLAUDE.md` ("Autonomous improvement loop")
+has the procedure and its limits, `docs/knowledge.md` the metric rules.
+
 ---
 
 ## Tools
 
 | Purpose | Tools |
 |---|---|
-| Cover mix | `cover_mix.py`, `cover_masking.py`, `cover_compare.py` |
+| Cover mix | `cover_mix.py`, `cover_masking.py`, `cover_compare.py`, `cover_assess.py` |
 | Analysis | `analyze.py`, `compare_reference.py` |
 | Delivery | `codec_roundtrip.py`, `review_delivery.py`, `prepare_audition.py` |
 | Single-file experiments | `apply_eq.py`, `apply_dynamic_eq.py`, `apply_compression.py`, `apply_deesser.py`, `apply_reverb.py`, `apply_delay.py`, `apply_saturation.py`, `apply_exciter.py`, `apply_pitch_correct.py`, `apply_automation.py`, `apply_plugin.py` (VST3/AU) |

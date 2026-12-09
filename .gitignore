@@ -8,6 +8,9 @@ venv/
 dist/
 build/
 
+# song folders: the user's recordings, renders, reports and assessments (never published)
+covers/
+
 # audio working files
 *.wav
 *.flac

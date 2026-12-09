@@ -809,8 +809,7 @@ def render(config: dict, base_dir: Path) -> dict:
             if sends[fx] and level is not None:
                 send_in[fx] = send_in[fx] + (dry if level == 0 else dry * _db(level))
         stems[name] = np.pad(dry, ((0, tail), (0, 0))).astype(np.float32)
-    if stems:
-        stems = {"lead": np.pad(lead, ((0, tail), (0, 0))).astype(np.float32), **stems}
+    stems = {"lead": np.pad(lead, ((0, tail), (0, 0))).astype(np.float32), **stems}
 
     if bc["duck"]:
         duck = {k: v for k, v in bc["duck"].items() if k != "key"}
@@ -847,6 +846,7 @@ def render(config: dict, base_dir: Path) -> dict:
                                       "loudness_lufs": lead_bus["loudness_lufs"],
                                       "trim_db": lead_bus["trim_db"]},
                             "backing": b_info}
+    report["song_duration_s"] = round(n / sr, 3)
     return {"sample_rate": sr, "master": master, "vocal_post_fader": vocal_out + wet,
             "backing_post_fader": backing_out, "report": report,
             "backing_duration_s": b_info["duration_s"], "song_duration_s": n / sr,

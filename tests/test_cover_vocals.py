@@ -440,9 +440,52 @@ def test_run_writes_group_stems_and_group_report(tmp_path):
     assert "Group doubles" in text and "Vocal masking" in text
 
 
-def test_legacy_run_writes_no_stem_folder(tmp_path):
+def test_one_vocal_run_writes_only_the_lead_stem(tmp_path):
     write_inputs(tmp_path)
-    assert not (run(write_config(tmp_path)) / "stems").exists()
+    run_dir = run(write_config(tmp_path, sends={"reverb": None}))
+    assert sorted(p.name for p in (run_dir / "stems").iterdir()) == ["lead.wav"]
+    lead, _ = sf.read(run_dir / "stems" / "lead.wav")
+    vocal, _ = sf.read(run_dir / "vocal_post_fader.wav")
+    np.testing.assert_allclose(lead, vocal, atol=1e-7)          # no sends: dry lead == vocal stem
+
+
+def test_report_records_song_duration(tmp_path):
+    write_inputs(tmp_path)                                       # 8 s vocal and backing
+    report = json.loads((run(write_config(tmp_path)) / "report.json").read_text(encoding="utf-8"))
+    assert report["song_duration_s"] == 8.0
+
+
+def test_reported_body_is_shorter_than_the_export_with_a_send_tail(tmp_path):
+    write_inputs(tmp_path)                                       # 8 s; the reverb send is on by default
+    sung_to_the_end = place(8.0, [(4.0, band_noise(4.0, 200, 6000, -14, 2))])
+    sf.write(tmp_path / "vocal.wav", sung_to_the_end, SR, subtype="PCM_24")
+    run_dir = run(write_config(tmp_path))
+    report = json.loads((run_dir / "report.json").read_text(encoding="utf-8"))
+    assert report["sends"]["reverb"] == "on"
+    body = round(report["song_duration_s"] * SR)
+    assert body == 8 * SR
+    frames = sf.info(run_dir / "mix.wav").frames
+    assert frames > body                                          # the export carries the send tail
+    vocal, _ = sf.read(run_dir / "vocal_post_fader.wav")
+    assert len(vocal) == frames
+    tail = vocal[body:body + SR // 2]
+    assert np.sqrt(np.mean(tail ** 2)) > 1e-4                     # and that tail is not silence
+
+
+def test_lead_stem_equals_a_dry_control_when_a_send_is_active(tmp_path):
+    write_inputs(tmp_path)
+    control = run(write_config(tmp_path, sends={"reverb": None}))
+    wet_run = run(write_config(tmp_path))                          # same settings, reverb send on
+    report = json.loads((wet_run / "report.json").read_text(encoding="utf-8"))
+    assert report["sends"]["reverb"] == "on"
+    dry, _ = sf.read(control / "stems" / "lead.wav")
+    lead, _ = sf.read(wet_run / "stems" / "lead.wav")
+    vocal, _ = sf.read(wet_run / "vocal_post_fader.wav")
+    body = len(dry)
+    assert len(lead) == len(vocal) > body                        # padded to the export length
+    np.testing.assert_array_equal(lead[:body], dry)
+    np.testing.assert_array_equal(lead[body:], 0.0)
+    assert np.abs(vocal - lead).max() > 1e-3                     # the send is in the vocal stem only
 
 
 # ---------------------------------------------------------------- documentation
