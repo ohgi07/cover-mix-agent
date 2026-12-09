@@ -1,7 +1,8 @@
 """Guard against documentation drift between the docs and the tools/ dir.
 
-CLAUDE.md carries a large, hand-maintained tool table, and README.md /
-docs/knowledge.md carry command examples. It is easy for them to reference a
+CLAUDE.md carries a one-line tool index, docs/tools.md the hand-maintained
+tool table, and README.md / docs/knowledge*.md carry command examples. It is
+easy for them to reference a
 tool, flag or preset that no longer exists (which misdirects the agent) or to
 forget to document a newly added tool. These checks keep the docs and the
 code in sync cheaply: flags and preset names are looked up in the tool source
@@ -21,7 +22,10 @@ import pytest
 REPO_ROOT = Path(__file__).resolve().parent.parent
 TOOLS_DIR = REPO_ROOT / "tools"
 CLAUDE_MD = REPO_ROOT / "CLAUDE.md"
-DOCS = [CLAUDE_MD, REPO_ROOT / "README.md", REPO_ROOT / "docs" / "knowledge.md"]
+TOOLS_MD = REPO_ROOT / "docs" / "tools.md"
+KNOWLEDGE_INDEX = REPO_ROOT / "docs" / "knowledge.md"
+KNOWLEDGE_TOPICS = sorted((REPO_ROOT / "docs" / "knowledge").glob("*.md"))
+DOCS = [CLAUDE_MD, TOOLS_MD, REPO_ROOT / "README.md", KNOWLEDGE_INDEX, *KNOWLEDGE_TOPICS]
 
 # Private helper modules (leading underscore) are internal, not user-facing
 # tools, so they are exempt from the "must be documented" reverse check.
@@ -99,6 +103,30 @@ def test_every_tool_is_documented():
         if not p.name.startswith(_PRIVATE_PREFIX) and p.stem not in referenced
     )
     assert not undocumented, f"tools/ files missing from CLAUDE.md: {undocumented}"
+
+
+def test_every_tool_has_a_reference_row():
+    """Every public tools/*.py must have its own row in the docs/tools.md table."""
+    rows = {
+        m.group(1)
+        for line in _text(TOOLS_MD).splitlines()
+        if (m := re.match(r"\| `tools/([A-Za-z0-9_]+)\.py` \|", line))
+    }
+    missing = sorted(
+        p.name
+        for p in TOOLS_DIR.glob("*.py")
+        if not p.name.startswith(_PRIVATE_PREFIX) and p.stem not in rows
+    )
+    assert not missing, f"tools/ files without a row in docs/tools.md: {missing}"
+
+
+def test_knowledge_index_links_every_topic():
+    """docs/knowledge.md must name every topic file, and every named file must exist."""
+    index = _text(KNOWLEDGE_INDEX)
+    named = set(re.findall(r"docs/knowledge/([A-Za-z0-9_-]+\.md)", index))
+    on_disk = {p.name for p in KNOWLEDGE_TOPICS}
+    assert KNOWLEDGE_TOPICS, "docs/knowledge/ has no topic files"
+    assert named == on_disk, f"index names {sorted(named)}, disk has {sorted(on_disk)}"
 
 
 @pytest.mark.parametrize("doc", DOCS, ids=lambda p: p.name)
