@@ -171,7 +171,7 @@ def v1_table(monkeypatch):
 
 
 def test_tables_cover_every_metric():
-    # calibrated on 신호등 (Task 9, 2026-12-09); see docs/knowledge.md
+    # calibrated on 신호등 (Task 9, 2026-12-09); see docs/knowledge/assessment.md
     assert _assess_metrics.TOLERANCES_VERSION == 2
     assert set(TOLERANCES) == set(DIRECTIONS) == set(METRIC_IDS)
     assert TOLERANCES == {

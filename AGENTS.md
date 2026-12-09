@@ -1,6 +1,7 @@
 # Agent workflow
 
-Read `CLAUDE.md` for the shared agent workflow and `docs/knowledge.md` for
+Read `CLAUDE.md` for the shared agent workflow, `docs/tools.md` for tool
+arguments, and `docs/knowledge.md` (an index of `docs/knowledge/`) for
 evidence and engineering guidance. These instructions apply to every agent,
 regardless of model or host. Existing user instructions and approvals take
 precedence; do not ask again for authorized work.

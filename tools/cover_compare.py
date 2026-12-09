@@ -262,7 +262,7 @@ CUM_DUCK_CUT_RISE_DB = 1.5
 CUM_LIMITER_RISE_DB = 1.0
 # Wet contribution = balance_db - dry_balance_db (vocal_post_fader vs stems/lead.wav, same frames).
 # Calibrated on one song with a single lead vocal (신호등, stem-built variants, no listening,
-# 2026-12-09; docs/knowledge.md): doubling the wet raised it 0.48-0.64 dB per section, under the
+# 2026-12-09; docs/knowledge/assessment.md): doubling the wet raised it 0.48-0.64 dB per section, under the
 # balance Δmin, so it has its own limit: 2 x max(section-shift noise 0.135, largest rise from a
 # variant that left the sends alone, compression's 0.12) = 0.27, rounded up to 0.3.
 # Multi-group caveat: with several vocal groups vocal_post_fader also holds the other groups, so

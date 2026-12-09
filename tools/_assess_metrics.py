@@ -107,7 +107,7 @@ SIBILANCE = ((5000, 9000), (1000, 4000))
 TOLERANCES_VERSION = 2
 # (minimum meaningful change, tolerance) in the metric's unit; None = report only.
 # Version 2: calibrated on one song (신호등, stem-built variants, no listening, 2026-12-09;
-# docs/knowledge.md). Δmin >= 2 x the section-shift noise of cover - original; masking
+# docs/knowledge/assessment.md). Δmin >= 2 x the section-shift noise of cover - original; masking
 # 2 x noise (0.14) rounded up, tol 2 x Δmin; dynamics and sibilance raised to 2 x noise.
 # Report only: tone_shift_db (a 5 kHz shelf moved body/mid +1.9 dB and presence the wrong
 # way through the median level match), tail_ratio_db (never comparable there: <= 2 valid
