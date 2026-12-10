@@ -141,6 +141,7 @@ Standalone processing (experiments on one file; the delivered mix always comes f
 - `tools/apply_eq.py`, `tools/apply_dynamic_eq.py`, `tools/apply_compression.py`, `tools/apply_deesser.py`
 - `tools/apply_reverb.py` (IR pack from `tools/generate_irs.py`), `tools/apply_delay.py`, `tools/apply_saturation.py`
 - `tools/apply_pitch_correct.py` — pitch correction is the user's choice.
+- `tools/vocal_edit.py` — note-level pitch edits from an edits.json (Praat, spliced into the dry take); its edited.wav becomes cover_mix's vocal input. Edits are the user's choice.
 - `tools/apply_automation.py`, `tools/apply_plugin.py` (VST3 via pedalboard)
 - `tools/apply_exciter.py` — optional creative tool, not a default step; respect its relevance-check skip.
 - `tools/run_plan.py` — runs a declarative JSON plan of tool steps instead of an ad-hoc script.

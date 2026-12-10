@@ -697,7 +697,7 @@ def _master(mix: np.ndarray, sr: int, p: dict) -> tuple[np.ndarray, dict]:
     return out, stats
 
 
-FILE_INFO_KEYS = ("path", "sha256", "sample_rate", "channels", "duration_s", "resampled_to")
+FILE_INFO_KEYS = ("path", "sha256", "sample_rate", "channels", "duration_s", "resampled_to", "vocal_edit")
 
 
 def vocal_plan(config: dict) -> tuple[list, dict]:

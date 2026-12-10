@@ -8,6 +8,7 @@ into its group bus. cover_mix does the trims and the processing chain.
 from __future__ import annotations
 
 import hashlib
+import json
 from math import gcd
 from pathlib import Path
 
@@ -26,11 +27,31 @@ def load_raw(path: Path, sr: int) -> tuple[np.ndarray, dict]:
     info = {"path": str(path), "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
             "sample_rate": file_sr, "channels": data.shape[1],
             "duration_s": round(len(data) / file_sr, 3)}
+    edit = edit_provenance(path, info["sha256"])
+    if edit:
+        info["vocal_edit"] = edit
     if file_sr != sr:
         g = gcd(sr, file_sr)
         data = resample_poly(data, sr // g, file_sr // g, axis=0)
         info["resampled_to"] = sr
     return data, info
+
+
+def edit_provenance(path: Path, sha256: str) -> dict | None:
+    """The vocal_edit inputs behind an edited vocal: from the report.json beside it, only when that
+    report names this exact file (by SHA-256)."""
+    report_path = Path(path).parent / "report.json"
+    try:
+        report = json.loads(report_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(report, dict) or report.get("tool") != "vocal_edit":
+        return None
+    if report.get("output", {}).get("sha256") != sha256:
+        return None
+    inputs = report.get("inputs", {})
+    return {"report": str(report_path), "source_vocal_content_hash": inputs.get("vocal_content_hash"),
+            "notes_sha256": inputs.get("notes_sha256"), "edits_sha256": inputs.get("edits_sha256")}
 
 
 def offset_samples(sr: int, start_s: float, offset_ms: float) -> int:
