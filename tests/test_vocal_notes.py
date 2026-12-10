@@ -196,6 +196,141 @@ def test_chunked_inference_matches_one_pass():
 
 
 # ---------------------------------------------------------------------------
+# Unvoiced gaps: frame features, segments and onset kinds
+# ---------------------------------------------------------------------------
+
+def _tone(seconds, f0=220.0, level=0.3):
+    """Steady harmonic vowel (harmonics to 8 kHz, 1/k amplitudes): little energy above 4 kHz."""
+    t = np.arange(int(round(seconds * SR))) / SR
+    y = sum(np.sin(2 * np.pi * k * f0 * t) / k for k in range(1, int(8000 // f0) + 1))
+    return level * y / np.max(np.abs(y))
+
+
+def _noise(seconds, kind, level, seed):
+    """'hiss': white noise high-passed at 4 kHz (an s); 'breath': white noise through a one-pole
+    low-pass at 2 kHz (broadband, about a quarter of its power above 4 kHz); 'floor': room rumble
+    low-passed at 300 Hz."""
+    from scipy.signal import butter, sosfilt
+    x = np.random.default_rng(seed).normal(0, 1, int(round(seconds * SR)))
+    if kind == "hiss":
+        x = sosfilt(butter(4, 4000, "highpass", fs=SR, output="sos"), x)
+    elif kind == "breath":
+        x = sosfilt(butter(1, 2000, "lowpass", fs=SR, output="sos"), x)
+    else:
+        x = sosfilt(butter(2, 300, "lowpass", fs=SR, output="sos"), x)
+    return level * x / np.sqrt(np.mean(x ** 2))
+
+
+def _frames(seconds):
+    return int(round(seconds / HOP))
+
+
+def _classify(pieces, floor_level=0.0):
+    """Concatenate (kind, seconds) pieces; 'vowel' pieces are the notes. Returns the note frame
+    ranges, the segments and the onset kinds."""
+    audio, parts, k = [], [], 0
+    for i, (kind, seconds) in enumerate(pieces):
+        n = int(round(seconds * SR))
+        if kind == "vowel":
+            audio.append(_tone(seconds))
+            parts.append((k, k + _frames(seconds)))
+        elif kind == "tail":                     # the vowel going on, 20 dB down, unpitched for the tracker
+            audio.append(_tone(seconds, level=0.03))
+        elif kind == "silence":
+            audio.append(np.zeros(n))
+        else:
+            audio.append(_noise(seconds, kind, {"hiss": 0.05, "breath": 0.01}[kind], seed=i))
+        k += _frames(seconds)
+    mono = np.concatenate(audio)
+    if floor_level:
+        mono = mono + _noise(len(mono) / SR, "floor", floor_level, seed=99)
+    level, hf = vn.frame_features(mono, SR, k)
+    segments, onsets = vn.classify_gaps(parts, level, hf)
+    return parts, segments, onsets
+
+
+def _kinds(segments):
+    return [(s["kind"], s["note"], s["side"]) for s in segments]
+
+
+def test_frame_features_read_level_and_high_frequency_share():
+    mono = np.concatenate([_tone(0.3), _noise(0.3, "hiss", 0.05, 1), np.zeros(int(0.3 * SR))])
+    level, hf = vn.frame_features(mono, SR, 90)
+    assert len(level) == len(hf) == 90
+    assert hf[5:25].max() < 0.08 and hf[35:55].min() > 0.9        # vowel / s
+    assert level[5:25] == pytest.approx(20 * np.log10(np.sqrt(np.mean(_tone(0.3) ** 2))), abs=1.0)
+    assert level[35:55] == pytest.approx(20 * np.log10(0.05), abs=1.5)
+    assert level[65:85].max() < -100
+
+
+def test_consonant_breath_and_silence_in_gaps_are_classified():
+    parts, segments, onsets = _classify(
+        [("silence", 0.2), ("hiss", 0.08), ("vowel", 0.4), ("silence", 0.25), ("breath", 0.3),
+         ("silence", 0.15), ("vowel", 0.4), ("silence", 0.2)], floor_level=0.0005)
+    assert _kinds(segments) == [("silence", None, None), ("consonant", 0, "before"), ("silence", None, None),
+                                ("breath", 1, "before"), ("silence", None, None), ("silence", None, None)]
+    consonant, breath = segments[1], segments[3]
+    assert abs(consonant["a"] - 20) <= 2 and consonant["b"] == parts[0][0]
+    assert abs(breath["a"] - 93) <= 2 and abs(breath["b"] - 123) <= 2
+    assert segments[-1]["b"] == parts[-1][1] + 20                  # the trailing gap runs to the end
+    assert onsets == ["after_consonant", "after_silence"]
+
+
+def test_a_breath_in_a_pause_belongs_to_the_next_note_even_when_nearer_the_last():
+    _, segments, onsets = _classify([("vowel", 0.4), ("silence", 0.08), ("breath", 0.3), ("silence", 0.25),
+                                     ("vowel", 0.4)], floor_level=0.0005)
+    assert ("breath", 1, "before") in _kinds(segments)
+    assert onsets[1] == "after_silence"
+
+
+def test_room_noise_is_silence_not_voice():
+    _, segments, _ = _classify([("vowel", 0.4), ("silence", 0.5), ("vowel", 0.4)], floor_level=0.002)
+    assert _kinds(segments) == [("silence", None, None)]
+
+
+def test_tail_and_consonant_in_one_gap_go_to_their_own_notes():
+    parts, segments, onsets = _classify([("vowel", 0.4), ("tail", 0.05), ("hiss", 0.07), ("vowel", 0.4)])
+    assert _kinds(segments) == [("voice", 0, "after"), ("consonant", 1, "before")]
+    assert segments[0]["a"] == parts[0][1] and segments[1]["b"] == parts[1][0]
+    assert abs(segments[0]["b"] - (parts[0][1] + 5)) <= 2
+    assert onsets == ["after_silence", "after_consonant"]
+
+
+def test_onset_kinds_mark_pitch_changes_and_short_noise_as_consonant():
+    parts, segments, onsets = _classify([("vowel", 0.3), ("vowel", 0.3), ("silence", 0.3), ("breath", 0.05),
+                                         ("vowel", 0.3)])
+    assert parts[0][1] == parts[1][0]
+    assert onsets == ["after_silence", "pitch_change", "after_consonant"]   # 50 ms of breath noise: an h
+    assert _kinds(segments)[-1] == ("consonant", 2, "before")
+
+
+def test_energy_onset_is_the_start_of_the_attached_consonant():
+    parts, segments, _ = _classify([("silence", 0.2), ("hiss", 0.1), ("vowel", 0.3), ("silence", 0.2),
+                                    ("breath", 0.3), ("silence", 0.1), ("vowel", 0.3)])
+    starts = vn.energy_onsets(parts, segments)
+    assert abs(starts[0] - 20) <= 2                     # the s
+    assert starts[1] == parts[1][0]                     # a breath before a pause is not the syllable
+
+
+def test_a_consonant_within_20_ms_of_its_note_is_joined_to_it():
+    # 30 ms holes: two frames below the threshold once the 20 ms window has smeared the edges
+    parts, segments, onsets = _classify([("vowel", 0.3), ("silence", 0.3), ("hiss", 0.08), ("silence", 0.03),
+                                         ("vowel", 0.3), ("silence", 0.03), ("tail", 0.1), ("silence", 0.2)])
+    assert onsets[1] == "after_consonant"
+    assert abs(vn.energy_onsets(parts, segments)[1] - (parts[1][0] - 11)) <= 1
+    assert ("consonant", 1, "before") in _kinds(segments) and ("voice", 1, "after") in _kinds(segments)
+    tail = next(s for s in segments if s["kind"] == "voice")
+    assert tail["a"] == parts[1][1]                                   # no 20 ms of "silence" left in between
+
+
+def test_no_notes_gives_one_silence_segment():
+    level, hf = vn.frame_features(np.zeros(SR), SR, 100)
+    segments, onsets = vn.classify_gaps([], level, hf)
+    assert _kinds(segments) == [("silence", None, None)] and onsets == []
+    assert (segments[0]["a"], segments[0]["b"]) == (0, 100)
+
+
+# ---------------------------------------------------------------------------
 # Full run with the real model
 # ---------------------------------------------------------------------------
 
@@ -235,6 +370,15 @@ def test_full_run_finds_the_sung_notes(tmp_path):
     first = notes["notes"][0]
     assert first["start_s"] == pytest.approx(0.5 + 0.15, abs=0.03)   # absolute file time
     assert all(n["praat_agreement"] > 0.9 for n in notes["notes"])
+    assert notes["schema_version"] == 2
+    # the 15 ms fade-in can sound a frame before RMVPE voices it: at most a 30 ms "voice" lead-in
+    assert {n["onset_kind"] for n in notes["notes"]} <= {"after_silence", "after_voice"}
+    assert all(0 <= n["start_s"] - n["energy_onset_s"] <= 0.03 for n in notes["notes"])
+    segs = notes["segments"]
+    assert {s["kind"] for s in segs} <= {"silence", "voice"}         # digital silence and fading edges
+    assert segs[0]["start_s"] == 0.4 and segs[-1]["end_s"] == pytest.approx(0.4 + notes["analysis"]["frames"] * HOP)
+    spans = sorted([(s["start_s"], s["end_s"]) for s in segs] + [(n["start_s"], n["end_s"]) for n in notes["notes"]])
+    assert all(x[1] == pytest.approx(y[0]) for x, y in zip(spans, spans[1:]))     # notes and segments tile the range
     assert notes["input"]["content_hash"].startswith("audio-sha256:")
     assert notes["model"]["sha256"] and notes["analysis"]["start_s"] == 0.4
     frames = json.loads((tmp_path / "out" / "frames.json").read_text(encoding="utf-8"))

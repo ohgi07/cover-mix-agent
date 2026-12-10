@@ -34,8 +34,19 @@ voiced, the share of RMVPE-voiced frames Praat also calls voiced, and flags for 
 < 0.1 s, unstable spread > 80 cents, tracker_disagreement < 80 % pitch agreement, praat_unvoiced
 when Praat voices under half of the note). Flags are prompts to listen, not verdicts.
 
-Outputs (in --output-dir): notes.json (settings, provenance, summary, notes), frames.json (per-frame
-RMVPE pitch, salience and Praat pitch) and notes.txt (a table).
+Unvoiced gaps (segments): every frame outside the notes is classified from its level and its share
+of power above 4 kHz (20 ms window): silence (below a threshold 6 dB over the gap noise floor,
+kept 30-60 dB under the notes' loud level), consonant (s-like noise, or any noise under 100 ms),
+breath (noise of 100 ms or more), or voice (low-frequency energy without a tracked pitch: a fading
+vowel, a soft voiced consonant). Each sound belongs to the note it touches ("before" it: an onset
+consonant; "after" it: a tail or coda); a sound touching neither goes to the nearer note, and a
+breath in a pause to the next note. Per note, onset_kind says what precedes it (pitch_change when
+the previous note runs straight into it, else after_consonant / after_breath / after_voice /
+after_silence) and energy_onset_s where its attached consonant or voice starts (the voiced onset
+when there is none). The classes are heuristics to be checked by listening.
+
+Outputs (in --output-dir): notes.json (settings, provenance, summary, notes, segments), frames.json
+(per-frame RMVPE pitch, salience and Praat pitch) and notes.txt (a table).
 
 Usage:
   python tools/vocal_notes.py vocal.wav --output-dir DIR [--model rmvpe.onnx] [--start S] [--end S]
@@ -75,6 +86,16 @@ VIBRATO_MIN_FRAMES = 30
 VIBRATO_MIN_LAG, VIBRATO_MAX_LAG = 11, 29    # 9.1 to 3.4 Hz
 VIBRATO_MIN_CORR = 0.5
 SHORT_NOTE_S, UNSTABLE_IQR_C, MIN_AGREEMENT, MIN_PRAAT_VOICED = 0.1, 80.0, 0.8, 0.5
+# unvoiced gaps (classify_gaps)
+FEATURE_WINDOW_S = 0.02
+HF_SPLIT_HZ = 4000.0
+DIGITAL_SILENCE_DB = -100.0
+SILENCE_MARGIN_DB = 6.0
+SILENCE_RANGE_DB = (30.0, 60.0)     # the silence threshold stays 30-60 dB below the notes' loud level
+VOICE_HF, HISS_HF = 0.08, 0.5        # high-frequency share: vowel-like below, s-like at or above
+BREATH_MIN_FRAMES = 10              # noise of 100 ms or more is breath, shorter is a consonant
+MIN_SOUND_FRAMES = 2                # shorter sounds are silence (the frame after a note overlaps it)
+MIN_PIECE_FRAMES = 3
 
 _CENTS_MAPPING = np.pad(20 * np.arange(360) + 1997.3794084376191, (4, 4))
 _NAMES = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"]
@@ -393,6 +414,179 @@ def note_name(midi: float) -> str:
 
 
 # ---------------------------------------------------------------------------
+# Unvoiced gaps between notes: segments, onset kinds, energy onsets
+# (shared with the editor, so analysis and editing use one rule)
+# ---------------------------------------------------------------------------
+
+def frame_features(mono: np.ndarray, sr: int, n_frames: int) -> tuple[np.ndarray, np.ndarray]:
+    """Level (dBFS, RMS of a 20 ms Hann window) and the share of power at or above HF_SPLIT_HZ
+    (of the power above 100 Hz), for frames centred at k * HOP_S like the pitch frames."""
+    win = int(round(FEATURE_WINDOW_S * sr))
+    w = np.hanning(win)
+    padded = np.pad(np.asarray(mono, dtype=float), (win // 2, win))
+    view = np.lib.stride_tricks.sliding_window_view(padded, win)
+    freqs = np.fft.rfftfreq(win, 1 / sr)
+    high, band = freqs >= HF_SPLIT_HZ, freqs >= 100.0
+    level, hf = np.empty(n_frames), np.empty(n_frames)
+    centres = np.round(np.arange(n_frames) * HOP_S * sr).astype(int)
+    for s in range(0, n_frames, 2000):
+        frames = view[np.minimum(centres[s:s + 2000], len(view) - 1)] * w
+        power = np.abs(np.fft.rfft(frames, axis=1)) ** 2
+        level[s:s + 2000] = 10 * np.log10(np.mean(frames ** 2, axis=1) / np.mean(w ** 2) + 1e-20)
+        hf[s:s + 2000] = power[:, high].sum(axis=1) / (power[:, band].sum(axis=1) + 1e-30)
+    return level, hf
+
+
+def silence_threshold(level_db: np.ndarray, in_note: np.ndarray) -> float:
+    """Frames below this level (dBFS) are silence: SILENCE_MARGIN_DB above the noise floor (the
+    20th percentile of gap frames that are not digital silence), kept between 60 and 30 dB below
+    the loud level of the notes (95th percentile)."""
+    loud = float(np.percentile(level_db[in_note] if in_note.any() else level_db, 95))
+    gap = level_db[~in_note]
+    gap = gap[gap > DIGITAL_SILENCE_DB]
+    floor = float(np.percentile(gap, 20)) if len(gap) >= 10 else loud - SILENCE_RANGE_DB[1]
+    return float(np.clip(floor + SILENCE_MARGIN_DB, loud - SILENCE_RANGE_DB[1], loud - SILENCE_RANGE_DB[0]))
+
+
+def _hf_class(share: float) -> int:
+    return 0 if share < VOICE_HF else (2 if share >= HISS_HF else 1)
+
+
+def _piece_kind(cls: int, length: int) -> str:
+    if cls == 0:
+        return "voice"
+    if cls == 2 or length < BREATH_MIN_FRAMES:
+        return "consonant"
+    return "breath"
+
+
+def _pieces(cls: np.ndarray) -> list[list[int]]:
+    """[first, end, class] runs of one class; a run shorter than MIN_PIECE_FRAMES joins its longer
+    neighbour and takes that neighbour's class (shortest first)."""
+    cuts = np.flatnonzero(np.diff(cls)) + 1
+    pieces = [[int(a), int(b), int(cls[a])] for a, b in zip(np.r_[0, cuts], np.r_[cuts, len(cls)])]
+    while len(pieces) > 1:
+        lengths = [b - a for a, b, _ in pieces]
+        k = int(np.argmin(lengths))
+        if lengths[k] >= MIN_PIECE_FRAMES:
+            break
+        if k == 0 or (k < len(pieces) - 1 and lengths[k + 1] > lengths[k - 1]):
+            j = k + 1
+        else:
+            j = k - 1
+        lo, hi = min(j, k), max(j, k)
+        pieces[lo:hi + 1] = [[pieces[lo][0], pieces[hi][1], pieces[j][2]]]
+    return pieces
+
+
+def classify_gaps(parts: list[tuple[int, int]], level_db: np.ndarray, hf_share: np.ndarray,
+                  threshold_db: float | None = None) -> tuple[list[dict], list[str]]:
+    """Segments of every frame outside the notes, and each note's onset kind.
+
+    A gap's sounds (frames at or above the silence threshold; holes up to 20 ms bridged, sounds
+    under 20 ms dropped) are split where the median-filtered high-frequency share changes class
+    (pieces under 30 ms join their longer neighbour):
+    voice (< VOICE_HF: energy without a tracked pitch, such as a fading vowel or a soft voiced
+    consonant), consonant (>= HISS_HF, or noise shorter than 100 ms: s, ch, h, a release burst),
+    breath (noise of 100 ms or more). A sound touching the previous note (within 20 ms, the hole
+    included) belongs to it ("after"); one touching the next note belongs to that one ("before"); one touching both
+    gives its leading voice to the previous note and the rest to the next. A sound touching
+    neither is classified as a whole: a breath goes to the next note (an inhale before singing),
+    anything else to the nearer note (ties: the next). Everything else is silence (note None).
+    Segment frames are [a, b); note is an index into parts.
+    """
+    n = len(level_db)
+    parts = [(int(a), int(b)) for a, b in parts]
+    in_note = np.zeros(n, bool)
+    for a, b in parts:
+        in_note[a:b] = True
+    if threshold_db is None:
+        threshold_db = silence_threshold(level_db, in_note)
+    hf_smooth = median_filter(np.asarray(hf_share, dtype=float), size=3, mode="nearest")
+    edges = [0] + [x for p in parts for x in p] + [n]
+    segments: list[dict] = []
+    for g, (g0, g1) in enumerate(zip(edges[::2], edges[1::2])):
+        if g1 <= g0:
+            continue
+        prev = g - 1 if g > 0 else None
+        nxt = g if g < len(parts) else None
+        active = (level_db[g0:g1] >= threshold_db) & (level_db[g0:g1] > DIGITAL_SILENCE_DB)
+        holes = _runs(~active)
+        for a, b in holes:
+            if 0 < a and b < len(active) and b - a <= BRIDGE_FRAMES:
+                active[a:b] = True
+        silence = ("silence", None, None)
+        labelled = [silence] * (g1 - g0)
+        for a, b in _runs(active):
+            if b - a < MIN_SOUND_FRAMES:
+                continue
+            r0, r1 = g0 + a, g0 + b
+            touch_prev = prev is not None and r0 - g0 <= BRIDGE_FRAMES
+            touch_next = nxt is not None and g1 - r1 <= BRIDGE_FRAMES
+            h = hf_smooth[r0:r1]
+            pieces = _pieces(np.array([_hf_class(v) for v in h]))
+            kinds = [_piece_kind(c, p1 - p0) for p0, p1, c in pieces]
+            if not (touch_prev or touch_next):
+                pieces = [[0, r1 - r0, _hf_class(float(np.median(h)))]]
+                kinds = [_piece_kind(pieces[0][2], r1 - r0)]
+                if prev is None and nxt is None:
+                    owner = [(None, None)]
+                elif nxt is not None and (prev is None or kinds[0] == "breath" or g1 - r1 <= r0 - g0):
+                    owner = [(nxt, "before")]
+                else:
+                    owner = [(prev, "after")]
+            elif touch_prev and touch_next:
+                lead = 0
+                while lead < len(kinds) and kinds[lead] == "voice":
+                    lead += 1
+                if lead == len(kinds):
+                    owner = [(prev, "after")] * len(kinds)
+                else:
+                    owner = [(prev, "after")] * lead + [(nxt, "before")] * (len(kinds) - lead)
+            elif touch_prev:
+                owner = [(prev, "after")] * len(kinds)
+            else:
+                owner = [(nxt, "before")] * len(kinds)
+            for (p0, p1, _), kind, (note, side) in zip(pieces, kinds, owner):
+                labelled[a + p0:a + p1] = [(kind, note, side)] * (p1 - p0)
+            if touch_prev:                                   # the hole up to the note joins the sound
+                labelled[:a] = [labelled[a]] * a
+            if touch_next:
+                labelled[b:] = [labelled[b - 1]] * (len(labelled) - b)
+        k = 0
+        while k < len(labelled):
+            lab = labelled[k]
+            j = k + 1
+            while j < len(labelled) and labelled[j] == lab:
+                j += 1
+            segments.append({"a": g0 + k, "b": g0 + j, "kind": lab[0], "note": lab[1], "side": lab[2]})
+            k = j
+    onsets = []
+    by_end = {s["b"]: s for s in segments}
+    for i, (a, _) in enumerate(parts):
+        if i > 0 and parts[i - 1][1] == a:
+            onsets.append("pitch_change")
+        else:
+            before = by_end.get(a)
+            onsets.append(f"after_{before['kind']}" if before is not None else "after_silence")
+    return segments, onsets
+
+
+def energy_onsets(parts: list[tuple[int, int]], segments: list[dict]) -> list[int]:
+    """Per note: the first frame of the consonant or voice attached in front of it (a chain of
+    such segments ending at the note), else the note's own first (voiced) frame."""
+    by_end = {s["b"]: s for s in segments}
+    starts = []
+    for i, (a, _) in enumerate(parts):
+        k = a
+        while (s := by_end.get(k)) is not None and s["note"] == i and s["side"] == "before" \
+                and s["kind"] in ("consonant", "voice"):
+            k = s["a"]
+        starts.append(k)
+    return starts
+
+
+# ---------------------------------------------------------------------------
 # Tool
 # ---------------------------------------------------------------------------
 
@@ -447,10 +641,24 @@ def vocal_notes(input_path: Path, output_dir: Path, model_path: Path | None = No
     praat_s = time.perf_counter() - t
     praat_cents = to_cents(praat_hz)
 
+    parts = segment_notes(cents, threshold_cents, min_note_ms)
+    level_db, hf_share = frame_features(mono, sr, n)
+    in_note = np.zeros(n, bool)
+    for fa, fb in parts:
+        in_note[fa:fb] = True
+    silence_db = silence_threshold(level_db, in_note)
+    gaps, onset_kinds = classify_gaps(parts, level_db, hf_share, silence_db)
+    energy = energy_onsets(parts, gaps)
     notes = []
-    for i, (fa, fb) in enumerate(segment_notes(cents, threshold_cents, min_note_ms)):
+    for i, (fa, fb) in enumerate(parts):
         notes.append({"id": i + 1, "start_s": round(t0 + fa * HOP_S, 3), "end_s": round(t0 + fb * HOP_S, 3),
-                      "dur_s": round((fb - fa) * HOP_S, 3), **describe_note(cents, salience, praat_cents, fa, fb)})
+                      "dur_s": round((fb - fa) * HOP_S, 3), "onset_kind": onset_kinds[i],
+                      "energy_onset_s": round(t0 + energy[i] * HOP_S, 3),
+                      **describe_note(cents, salience, praat_cents, fa, fb)})
+    segments = [{"start_s": round(t0 + g["a"] * HOP_S, 3), "end_s": round(t0 + g["b"] * HOP_S, 3),
+                 "kind": g["kind"], "note_id": None if g["note"] is None else g["note"] + 1, "side": g["side"],
+                 "level_db": round(float(np.median(level_db[g["a"]:g["b"]])), 1),
+                 "hf_share": round(float(np.median(hf_share[g["a"]:g["b"]])), 3)} for g in gaps]
 
     output_dir.mkdir(parents=True, exist_ok=True)
     frames = {"start_s": round(t0, 6), "hop_s": HOP_S, "frame_time": "start_s + k * hop_s (frame centre)",
@@ -467,7 +675,7 @@ def vocal_notes(input_path: Path, output_dir: Path, model_path: Path | None = No
         for f in note["flags"]:
             flag_counts[f] = flag_counts.get(f, 0) + 1
     report = {
-        "schema_version": 1,
+        "schema_version": 2,
         "tool": "vocal_notes",
         "input": {"path": str(Path(input_path).resolve()), "content_hash": content_hash(input_path),
                   "sample_rate": sr, "channels": info.channels, "duration_s": round(info.frames / sr, 3),
@@ -479,7 +687,10 @@ def vocal_notes(input_path: Path, output_dir: Path, model_path: Path | None = No
                   "matches_published_rmvpe_onnx": model_sha == PUBLISHED_RMVPE_ONNX_SHA256},
         "settings": {"threshold_cents": threshold_cents, "min_note_ms": min_note_ms, "smooth_ms": SMOOTH_MS,
                      "voicing_threshold": VOICING_THRESHOLD, "agreement_cents": AGREEMENT_CENTS,
-                     "praat_floor_hz": floor_hz, "praat_ceiling_hz": ceiling_hz},
+                     "praat_floor_hz": floor_hz, "praat_ceiling_hz": ceiling_hz,
+                     "segments": {"window_s": FEATURE_WINDOW_S, "hf_split_hz": HF_SPLIT_HZ,
+                                  "silence_threshold_db": round(silence_db, 1), "voice_hf": VOICE_HF,
+                                  "hiss_hf": HISS_HF, "breath_min_ms": BREATH_MIN_FRAMES * HOP_S * 1000}},
         "engine": _engine_versions(),
         "summary": {
             "notes": len(notes), "flagged": flag_counts,
@@ -488,11 +699,15 @@ def vocal_notes(input_path: Path, output_dir: Path, model_path: Path | None = No
             "praat_agreement_pct": round(100 * float(agree.mean()), 1) if both.any() else None,
             "rmvpe_voiced_praat_unvoiced_pct": (round(100 * float((voiced & ~(praat_hz > 0)).sum() / voiced.sum()), 1)
                                                 if voiced.any() else None),
+            "onset_kinds": {k: onset_kinds.count(k) for k in sorted(set(onset_kinds))},
+            "segment_kinds": {k: sum(g["kind"] == k for g in gaps)
+                              for k in ("consonant", "breath", "voice", "silence")},
         },
         "timing_s": {"model_load": round(load_s, 1), "rmvpe": round(rmvpe_s, 1), "praat": round(praat_s, 1),
                      "total": round(time.perf_counter() - t_start, 1)},
         "frames_file": {"path": str(frames_path.resolve()), "sha256": _sha256(frames_path)},
         "notes": notes,
+        "segments": segments,
     }
     (output_dir / "notes.json").write_text(json.dumps(report, indent=1, allow_nan=False), encoding="utf-8")
     (output_dir / "notes.txt").write_text(_table(report), encoding="utf-8")
@@ -518,7 +733,7 @@ def _table(report: dict) -> str:
              f"analysed {an['start_s']:.2f}-{an['end_s']:.2f} s, voiced {an['voiced_pct']} %, {s['notes']} notes, "
              f"RMVPE-Praat agreement {s['praat_agreement_pct']} %",
              f"{'id':>4} {'start_s':>9} {'end_s':>9} {'dur_s':>6} {'midi':>7} {'note':>8} {'iqr_c':>6} {'drift_c':>7} "
-             f"{'vib_hz':>6} {'vib_c':>6} {'agree':>5} {'p_vcd':>5}  flags"]
+             f"{'vib_hz':>6} {'vib_c':>6} {'agree':>5} {'p_vcd':>5} {'onset':>15}  flags"]
     for q in report["notes"]:
         def opt(v, fmt):
             return format(v, fmt) if v is not None else "-"
@@ -526,7 +741,7 @@ def _table(report: dict) -> str:
                      f"{q['centre_midi']:>7.2f} {note_name(q['centre_midi']):>8} {q['iqr_c']:>6.1f} "
                      f"{opt(q['drift_c'], '>7.1f'):>7} {opt(q['vibrato_rate_hz'], '.1f'):>6} "
                      f"{opt(q['vibrato_extent_c'], '.0f'):>6} {opt(q['praat_agreement'], '.2f'):>5} "
-                     f"{q['praat_voiced']:>5.2f}  {' '.join(q['flags'])}")
+                     f"{q['praat_voiced']:>5.2f} {q['onset_kind']:>15}  {' '.join(q['flags'])}")
     return "\n".join(lines) + "\n"
 
 

@@ -206,7 +206,7 @@ has the procedure and its limits, `docs/knowledge/assessment.md` the metric rule
 | Purpose | Tools |
 |---|---|
 | Cover mix | `cover_mix.py`, `cover_masking.py`, `cover_compare.py`, `cover_assess.py` |
-| Analysis | `analyze.py`, `compare_reference.py`, `vocal_notes.py` (RMVPE notes) |
+| Analysis | `analyze.py`, `compare_reference.py`, `vocal_notes.py` (RMVPE notes), `vocal_reference.py` (cover-to-original note targets) |
 | Delivery | `codec_roundtrip.py`, `review_delivery.py`, `prepare_audition.py` |
 | Single-file experiments | `apply_eq.py`, `apply_dynamic_eq.py`, `apply_compression.py`, `apply_deesser.py`, `apply_reverb.py`, `apply_delay.py`, `apply_saturation.py`, `apply_exciter.py`, `apply_pitch_correct.py`, `apply_automation.py`, `apply_plugin.py` (VST3/AU) |
 | Utilities | `run_plan.py`, `generate_irs.py` |
