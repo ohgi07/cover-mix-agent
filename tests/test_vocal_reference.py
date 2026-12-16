@@ -195,3 +195,178 @@ def test_tool_refuses_notes_without_segments(tmp_path):
     original.write_text(json.dumps(data), encoding="utf-8")
     with pytest.raises(ValueError, match="schema"):
         vr.vocal_reference(cover, original, tmp_path / "out")
+
+
+# ---------------------------------------------------------------------------
+# Semitone targets with the backing (stage 6 of the vocal-editing plan)
+# ---------------------------------------------------------------------------
+
+def _chroma(*pcs):
+    """A backing that holds these pitch classes (0 = C), as chroma_of(t0, t1)."""
+    h = np.full(1200, 0.05)
+    for pc in pcs:
+        h[(np.arange(-20, 21) + pc * 100) % 1200] = 3.0
+    return lambda t0, t1: h
+
+
+def _row(i, start, midi, status="edit", target=None, dur=0.3, iqr=10.0):
+    r = {"id": i, "start_s": start, "end_s": round(start + dur, 3), "dur_s": dur, "cover_midi": midi,
+         "cover_iqr_c": iqr, "status": status, "shift_c": 0.0}
+    if target is not None:
+        r["target_midi"] = target
+    return r
+
+
+def _orig(*notes):
+    return [{"id": k, "start_s": a, "end_s": b, "centre_midi": m, "flags": []} for k, (a, b, m) in enumerate(notes)]
+
+
+def _snap(rows, chroma, original=(), offset_s=0.0, shares=None):
+    return {r["id"]: r for r in vr.snap_targets(rows, list(original), chroma, offset_s, original_shares=shares)}
+
+
+def test_snap_moves_a_wrong_semitone_to_the_originals_only_when_the_backing_backs_it():
+    rows = [_row(1, 1.0, 60.40, target=61.02)]                      # sung C4+40, the original sings C#4
+    assert _snap(rows, _chroma(1))[1]["shift_c"] == pytest.approx(60, abs=0.1)
+    assert _snap(rows, _chroma(0))[1]["shift_c"] == pytest.approx(-40, abs=0.1)
+
+
+def test_snap_follows_the_original_through_a_run_sung_a_semitone_off_despite_the_backing():
+    # five paired notes in 2 s all sung a semitone under the original (stage 6, 2:28-2:38): the
+    # original's line wins even where the backing supports the singer's semitones
+    run = [_row(i, 1.0 + 0.4 * i, m + 0.35, target=m + 1.0) for i, m in enumerate((60, 62, 64, 65, 67))]
+    got = _snap(run, _chroma(0, 2, 4, 5, 7))
+    assert [got[i]["shift_c"] for i in range(5)] == [pytest.approx(65, abs=0.1)] * 5
+    assert all("run" in got[i]["snap_rule"] for i in range(5))
+    # one such note among notes the singer sang on the original's semitones is left to the backing
+    lone = [_row(i, 1.0 + 0.4 * i, m + 0.05, target=m) for i, m in enumerate((60, 62, 64, 65, 67))]
+    lone[2] = _row(2, 1.8, 64.35, target=65.0)
+    assert _snap(lone, _chroma(0, 2, 4, 7))[2]["shift_c"] == pytest.approx(-35, abs=0.1)   # F unsupported
+
+
+def test_snap_limit_counts_the_nearer_of_the_original_pitch_and_its_semitone():
+    # stage 6 notes 280/306: the original's pitch is 115 c away, its semitone 127 c
+    near = _snap([_row(1, 1.0, 59.73, target=60.88)], _chroma(1))[1]
+    assert near["shift_c"] == pytest.approx(127, abs=0.1)
+    far = _snap([_row(1, 1.0, 59.60, target=61.30)], _chroma(1))[1]   # 140 c and 170 c: too far
+    assert far["shift_c"] == pytest.approx(40, abs=0.1)
+
+
+def test_snap_puts_an_ambiguous_note_without_reference_on_a_semitone_the_original_sings():
+    # the original sings B, D# and C# around it; C is not among them (stage 6 note 55)
+    original = _orig((2.0, 3.0, 59.0), (3.0, 4.0, 63.0), (6.0, 7.0, 61.0))
+    rows = [_row(1, 7.0, 59.52, status="unclear_reference"),          # 48 c over B, 52 c under C
+            _row(2, 8.0, 60.20, status="no_reference"),               # 20 c from C: not ambiguous
+            _row(3, 9.0, 60.05, status="unclear_reference")]          # under 10 c: left alone
+    got = _snap(rows, _chroma(0), original, offset_s=2.0)             # backing time = cover time - 2 s
+    assert got[1]["shift_c"] == pytest.approx(-52, abs=0.1)
+    assert got[2]["shift_c"] == pytest.approx(-20, abs=0.1)
+    assert got[3]["shift_c"] == 0.0 and got[3]["status"] == "unshifted"
+
+
+def test_snap_moves_a_note_without_original_target_off_a_semitone_the_backing_rejects():
+    # stage 6 note 307 (2:20): sung C4+13 for 0.7 s; the original wobbles around C# (no clear target)
+    # and the backing holds C# but no C
+    rows = [_row(1, 1.0, 60.13, status="unclear_reference", dur=0.7)]
+    leans = lambda t0, t1: {61: 0.45, 60: 0.3, 59: 0.25}
+    got = _snap(rows, _chroma(1), shares=leans)[1]
+    assert got["shift_c"] == pytest.approx(87, abs=0.1) and "backing" in got["snap_rule"]
+    assert _snap(rows, _chroma(1, 0), shares=leans)[1]["shift_c"] == pytest.approx(-13, abs=0.1)   # C supported
+    assert _snap(rows, _chroma(1), shares=lambda t0, t1: {61: 0.3, 60: 0.4, 59: 0.3})[1]["shift_c"] == \
+        pytest.approx(-13, abs=0.1)                                                                  # no lean to C#
+    assert _snap(rows, _chroma(1))[1]["shift_c"] == pytest.approx(-13, abs=0.1)                     # no original frames
+
+
+def test_snap_reads_the_original_where_the_alignment_puts_the_note():
+    rows = [{**_row(1, 5.0, 60.13, status="unclear_reference", dur=0.7), "ref_start_s": 3.8}]
+    seen = []
+    vr.snap_targets(rows, [], _chroma(1), 1.0, original_shares=lambda t0, t1: seen.append((t0, t1)) or None)
+    assert seen and seen[0] == (pytest.approx(3.8), pytest.approx(4.5))
+
+
+def test_snap_lets_an_unsteady_note_follow_its_steady_neighbour():
+    rows = [_row(1, 1.0, 60.30, dur=0.4),
+            _row(2, 1.42, 62.45, status="unstable", dur=0.18, iqr=120.0),   # 45 c off, touching note 1
+            _row(3, 3.0, 62.45, status="unstable", dur=0.18, iqr=120.0)]    # no steady note within 0.3 s
+    got = _snap(rows, _chroma(0, 2))
+    assert got[1]["shift_c"] == pytest.approx(-30, abs=0.1)
+    assert got[2]["shift_c"] == pytest.approx(-30, abs=0.1) and "follows note 1" in got[2]["snap_rule"]
+    assert got[3]["shift_c"] == 0.0
+
+
+def _write_backing(path: Path, seconds=17.0, sr=16000):
+    import soundfile as sf
+    t = np.arange(int(seconds * sr)) / sr
+    y = sum(0.1 * np.sin(2 * np.pi * 440 * 2 ** ((m - 69) / 12) * t) for m in (60, 64, 67))
+    sf.write(path, y, sr)
+    return path
+
+
+def test_tool_writes_semitone_edits_for_vocal_edit_with_the_backing(tmp_path):
+    cover = _write_notes(tmp_path / "cover", {"melody": MELODY, "length_s": 16.0, "shift": _cover_shift,
+                                              "detune": {1: -60, 3: 30}})
+    original = _write_notes(tmp_path / "original", {"melody": MELODY})
+    backing = _write_backing(tmp_path / "backing.wav")
+    vr.vocal_reference(cover, original, tmp_path / "out", backing=backing)
+    snap = json.loads((tmp_path / "out" / "edits_snap.json").read_text(encoding="utf-8"))
+    edits = json.loads((tmp_path / "out" / "edits.json").read_text(encoding="utf-8"))
+    assert snap["tool"] == "vocal_reference" and snap["kind"] == "edit"
+    assert snap["source"]["cover_notes_sha256"] == edits["source"]["cover_notes_sha256"]
+    assert snap["source"]["backing_sha256"] and snap["source"]["backing_offset_s"] == pytest.approx(1.23, abs=0.03)
+    assert snap["settings"] == vr.SNAP_EDIT_SETTINGS
+    assert [n["id"] for n in snap["notes"]] == [n["id"] for n in edits["notes"]]
+    assert all((n["status"] == "edit") == (n["shift_c"] != 0) for n in snap["notes"])
+    assert all(abs(n["cover_midi"] + n["shift_c"] / 100 - round(n["cover_midi"] + n["shift_c"] / 100)) < 0.005
+               for n in snap["notes"] if n["status"] == "edit" and "follows" not in n["snap_rule"])
+
+
+def test_tool_checks_listening_expectations_against_a_reviewed_edit(tmp_path):
+    cover = _write_notes(tmp_path / "cover", {"melody": MELODY, "length_s": 16.0, "shift": _cover_shift,
+                                              "detune": {1: -60, 3: 30}})
+    original = _write_notes(tmp_path / "original", {"melody": MELODY})
+    backing = _write_backing(tmp_path / "backing.wav")
+    vr.vocal_reference(cover, original, tmp_path / "first", backing=backing)
+    expect = tmp_path / "expectations.json"
+    expect.write_text(json.dumps({"schema_version": 1, "expectations": [
+        {"kind": "keep", "span_s": [0.0, 16.0], "from": "first/edits_snap.json", "quote": "fine"},
+        {"kind": "change", "span_s": [2.0, 4.0], "from": "first/edits_snap.json", "quote": "odd here"}]}),
+        encoding="utf-8")
+    vr.vocal_reference(cover, original, tmp_path / "second", backing=backing, expect=expect)
+    snap = json.loads((tmp_path / "second" / "edits_snap.json").read_text(encoding="utf-8"))
+    keep, change = snap["expectations"]["results"]
+    assert keep["passed"] is True and change["passed"] is False and change["changed_notes"] == []
+    assert snap["expectations"]["passed"] == 1 and snap["expectations"]["failed"] == 1
+
+
+def test_expectation_spans_are_heard_times_on_the_backing_timeline(tmp_path):
+    cover = _write_notes(tmp_path / "cover", {"melody": MELODY, "length_s": 16.0, "shift": _cover_shift,
+                                              "detune": {1: -60, 3: 30}})
+    original = _write_notes(tmp_path / "original", {"melody": MELODY})
+    backing = _write_backing(tmp_path / "backing.wav")
+    vr.vocal_reference(cover, original, tmp_path / "first", backing=backing)
+    reviewed = json.loads((tmp_path / "first" / "edits_snap.json").read_text(encoding="utf-8"))
+    note = next(n for n in reviewed["notes"] if n["id"] == 2)
+    note["status"], note["shift_c"] = "edit", note["shift_c"] + 50          # what the listener heard differed
+    (tmp_path / "reviewed.json").write_text(json.dumps(reviewed), encoding="utf-8")
+    heard = note["start_s"] - 1.23                                         # its time in the mix
+    expect = tmp_path / "expectations.json"
+    expect.write_text(json.dumps({"schema_version": 1, "expectations": [
+        {"kind": "change", "span_s": [heard - 0.1, heard + 0.1], "from": "reviewed.json", "quote": "odd"}]}),
+        encoding="utf-8")
+    vr.vocal_reference(cover, original, tmp_path / "second", backing=backing, expect=expect)
+    result = json.loads((tmp_path / "second" / "edits_snap.json").read_text(encoding="utf-8"))["expectations"]
+    assert result["results"][0]["changed_notes"] == [2] and result["passed"] == 1
+
+
+def test_tool_refuses_expectations_from_another_take(tmp_path):
+    cover = _write_notes(tmp_path / "cover", {"melody": MELODY, "length_s": 16.0, "shift": _cover_shift})
+    original = _write_notes(tmp_path / "original", {"melody": MELODY})
+    backing = _write_backing(tmp_path / "backing.wav")
+    other = tmp_path / "other.json"
+    other.write_text(json.dumps({"kind": "edit", "source": {"cover_notes_sha256": "0" * 64}, "notes": []}),
+                     encoding="utf-8")
+    expect = tmp_path / "expectations.json"
+    expect.write_text(json.dumps({"schema_version": 1, "expectations": [
+        {"kind": "keep", "span_s": [0.0, 16.0], "from": "other.json", "quote": "fine"}]}), encoding="utf-8")
+    with pytest.raises(ValueError, match="another take"):
+        vr.vocal_reference(cover, original, tmp_path / "out", backing=backing, expect=expect)

@@ -13,6 +13,8 @@ default keeps the whole vibrato, the user's choice of 2026-12-10):
     neighbour (tail notes);
   - between notes the shift steps; gaps of up to 200 ms are bridged linearly; then a 30 ms moving
     average (edits.json "transitions" can lengthen it at one boundary);
+  - curve.hold_ms (off by default) keeps a note's shift that long into the silence before and after
+    it (unbridged gaps only), so the moving average no longer starts the note at half its shift;
   - notes of 0.5 s or more with status edit or in_tune keep drift_keep of their slow deviation from
     the median and vibrato_keep of the fast part, ramped in over 80 ms at both ends. The slow part is
     a moving average over two vibrato periods (vocal_notes' vibrato detector gives the period; the
@@ -20,8 +22,10 @@ default keeps the whole vibrato, the user's choice of 2026-12-10):
     periodic vibrato is all slow. protect_glides leaves onset scoops and end falls of up to 150 ms
     (the note's ends 50 cents or more away from its median) unchanged.
 Render: each edited region (with 0.2 s of context) goes through Praat's overlap-add resynthesis
-with the pitch tier multiplied by the curve; the analysis range is fitted to the region's pitch; an
-unedited Praat render gives the engine's lag (+-2 ms).
+with the pitch tier multiplied by the curve; the analysis range is fitted to the region's pitch. An
+edited note under 1.1 x that floor (it came out at a harmonic or unshifted) gets a second render
+with a floor under it, used only around it (not a note vocal_notes flags praat_unvoiced: no pitch
+to lock onto); an unedited Praat render gives each render's lag (+-2 ms).
 Splice (round 3): only RMVPE-voiced audio (dilated 15 ms) inside the edit (dilated 20 ms) is
 replaced; each replaced stretch is moved by up to 3 ms to line up with the dry waveform at both
 ends; 5 ms stretches where the processed audio is more than 6 dB above the dry take fall back to
@@ -72,18 +76,19 @@ AUDIBLE_RMS = 1e-3
 ENVELOPE_FFT = 2048
 ENVELOPE_MAX_HZ = 8000.0
 ENVELOPE_RANGE_DB = 40.0
+LOW_NOTE_MARGIN = 1.1              # an edited note under 1.1 x the region's Praat floor gets its own render
 
 DEFAULTS = {
     "attach": {"max_s": 0.15, "neighbour_s": 0.3, "gap_s": 0.02},
     "steady": {"min_s": 0.5, "drift_keep": 0.5, "vibrato_keep": 1.0, "ramp_ms": 80.0, "protect_glides": False},
-    "curve": {"transition_ms": 30.0, "link_gap_ms": 200.0},
+    "curve": {"transition_ms": 30.0, "link_gap_ms": 200.0, "hold_ms": 0.0},
     "splice": {"voiced_pad_ms": 15.0, "curve_pad_ms": 20.0, "align_ms": 3.0, "align_window_ms": 10.0,
                "burst_db": 6.0, "crossfade_ms": 10.0, "level_match_ms": 0.0},
     "render": {"pad_s": 0.2, "join_s": 0.5},
     "gain": {"ramp_ms": 15.0},
 }
 RANGES = {("steady", "drift_keep"): (0, 1), ("steady", "vibrato_keep"): (0, 1),
-          ("curve", "transition_ms"): (5, 200), ("splice", "crossfade_ms"): (1, 50),
+          ("curve", "transition_ms"): (5, 200), ("curve", "hold_ms"): (0, 100), ("splice", "crossfade_ms"): (1, 50),
           ("splice", "level_match_ms"): (0, 100), ("gain", "ramp_ms"): (5, 50)}
 
 
@@ -246,6 +251,22 @@ def build_curve(n_samples: int, sr: int, notes: list[dict], rows: dict, f0_hz: n
         g0, g1 = to_ms(left["end"]), to_ms(right["start"])
         if 0 < g1 - g0 <= link:
             ms[g0:g1] = np.linspace(shift[left["id"]], shift[right["id"]], g1 - g0)
+    hold = int(round(s["curve"]["hold_ms"]))
+    if hold:
+        # a note next to silence (an unbridged gap) keeps its shift `hold` ms into the silence, so the
+        # transition ramp lies there and not on its first and last voiced sound
+        held = ms.copy()
+        for i, q in enumerate(ordered):
+            a, b = to_ms(q["start"]), to_ms(q["end"])
+            prev_end = to_ms(ordered[i - 1]["end"]) if i else None
+            next_start = to_ms(ordered[i + 1]["start"]) if i + 1 < len(ordered) else None
+            if prev_end is None or a - prev_end > link:
+                lo = max(0, a - hold) if prev_end is None else max(a - hold, (prev_end + a + 1) // 2)
+                held[lo:a] = shift[q["id"]]
+            if next_start is None or next_start - b > link:
+                hi = min(len(ms), b + hold) if next_start is None else min(b + hold, (b + next_start) // 2)
+                held[b:hi] = shift[q["id"]]
+        ms = held
     raw = ms
     width = int(round(s["curve"]["transition_ms"]))
     ms = np.convolve(raw, np.ones(width) / width, mode="same")
@@ -383,13 +404,19 @@ def splice(dry: np.ndarray, wet: np.ndarray, curve: np.ndarray, voiced_frames: n
                                          "unvoiced_left_dry_ms": round(left_dry / sr * 1000, 0)}
 
 
-def _praat_render(x: np.ndarray, sr: int, curve: np.ndarray | None, f0_hz: np.ndarray, tmp: Path):
+def _praat_render(x: np.ndarray, sr: int, curve: np.ndarray | None, f0_hz: np.ndarray, tmp: Path,
+                  low_hz: float | None = None):
+    """Praat overlap-add resynthesis; the analysis floor is 0.75 x the region's 2nd pitch percentile,
+    or 0.75 x low_hz when that is lower (the second render for low notes)."""
     import parselmouth
     from parselmouth.praat import call
 
     from apply_pitch_correct import _read_tier, _write_tier
     v = f0_hz[f0_hz > 0]
-    floor = max(50, round(0.75 * float(np.percentile(v, 2))))
+    lowest = float(np.percentile(v, 2))
+    if low_hz:
+        lowest = min(lowest, float(low_hz))
+    floor = max(50, round(0.75 * lowest))
     ceil = min(1500, round(1.4 * float(np.percentile(v, 98))))
     manip = call(parselmouth.Sound(x, sampling_frequency=sr), "To Manipulation", 0.01, floor, ceil)
     if curve is not None:
@@ -602,6 +629,7 @@ def vocal_edit(vocal: Path, notes_path: Path, edits_path: Path, output_dir: Path
                 regions[-1] = (regions[-1][0], b)
             else:
                 regions.append((a, b))
+    praat_unvoiced = {q["id"] for q in report["notes"] if "praat_unvoiced" in (q.get("flags") or [])}
     out = x.copy()
     region_info, splice_info = [], {"region_lags": [], "burst_frames_5ms": 0, "unvoiced_left_dry_ms": 0.0}
     session = vocal_notes.load_rmvpe(Path(model_path)) if model_path else None
@@ -619,13 +647,39 @@ def vocal_edit(vocal: Path, notes_path: Path, edits_path: Path, output_dir: Path
             ident, floor, ceil = _praat_render(xr, sr, None, fr, tmp)
             lag = _lag_of(ident, xr, int(round(0.002 * sr)))
             wet = _align(_praat_render(xr, sr, cr, fr, tmp)[0], lag, len(xr))
+            # notes the curve moves whose median pitch is under LOW_NOTE_MARGIN x the region's floor:
+            # a second render with a floor under them, used only around them (lowering the whole
+            # region's floor changes the other notes' render). Notes Praat hears as unvoiced
+            # (vocal_notes' praat_unvoiced flag) have no pitch to come out at a harmonic.
+            low = []
+            for q in notes:
+                qa, qb = q["start"] // hop, q["end"] // hop + 1
+                fq = f0[qa:qb]
+                if (q["start"] < hi and q["end"] > lo and active[qa:qb].any() and (fq > 0).any()
+                        and q["id"] not in praat_unvoiced):
+                    med = float(np.median(fq[fq > 0]))
+                    if med < LOW_NOTE_MARGIN * floor:
+                        low.append((q, med))
+            low_info = {}
+            if low:
+                ident2, floor2, _ = _praat_render(xr, sr, None, fr, tmp, min(m for _, m in low))
+                lag2 = _lag_of(ident2, xr, int(round(0.002 * sr)))
+                wet2 = _align(_praat_render(xr, sr, cr, fr, tmp, min(m for _, m in low))[0], lag2, len(xr))
+                pad = int(round((settings["splice"]["curve_pad_ms"] + settings["splice"]["crossfade_ms"]) / 1000 * sr))
+                m2 = np.zeros(len(xr))
+                for q, _ in low:
+                    m2[max(0, q["start"] - lo - pad):max(0, min(len(xr), q["end"] - lo + pad))] = 1.0
+                ramp = max(1, int(round(settings["splice"]["crossfade_ms"] / 1000 * sr)))
+                m2 = np.clip(np.convolve(m2, np.ones(ramp) / ramp, mode="same"), 0, 1)
+                wet = wet * (1 - m2) + wet2 * m2
+                low_info = {"low_floor_hz": floor2, "low_floor_notes": sorted(q["id"] for q, _ in low)}
             spliced, si = splice(xr, wet, cr, fr > 0, sr, settings["splice"])
             out[lo:hi] = spliced
             splice_info["region_lags"] += si["region_lags"]
             splice_info["burst_frames_5ms"] += si["burst_frames_5ms"]
             splice_info["unvoiced_left_dry_ms"] += si["unvoiced_left_dry_ms"]
             region_info.append({"start_s": round(lo / sr, 3), "end_s": round(hi / sr, 3), "praat_floor_hz": floor,
-                                "praat_ceiling_hz": ceil, "engine_lag_samples": lag,
+                                "praat_ceiling_hz": ceil, "engine_lag_samples": lag, **low_info,
                                 "render_s": round(time.perf_counter() - t0, 2)})
             if session is not None:
                 ce, fe = _pitch_follow(spliced, _cents(fr), cr[::hop], [q for q in notes if lo <= q["start"] < hi],

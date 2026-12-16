@@ -161,6 +161,22 @@ def test_a_boundary_transition_can_be_lengthened():
     assert ramp_ms(longer) == pytest.approx(80, abs=2)
 
 
+def test_hold_puts_the_shift_in_place_before_a_note_that_follows_silence():
+    # a note 0.5-0.9 s after silence, then one 0.95-1.2 s (bridged gap) with another shift
+    notes = [{"id": 1, "start": 24000, "end": 43200}, {"id": 2, "start": 45600, "end": 57600}]
+    rows = [{"id": 1, "status": "edit", "shift_c": 60.0}, {"id": 2, "status": "edit", "shift_c": 20.0}]
+    f0 = np.full(151, 220.0)
+    default, _ = ve.target_curve(72000, SR, notes, rows, f0)
+    held, _ = ve.target_curve(72000, SR, notes, rows, f0, {"curve": {"hold_ms": 30.0}})
+    on, off = 24000, 57600
+    assert default[on] == pytest.approx(30, abs=2)                 # half way up at the first voiced sample
+    assert np.all(np.abs(held[on:on + 960] - 60) < 0.5)            # full shift from the first sample
+    assert np.all(np.abs(held[off - 960:off] - 20) < 0.5)          # and up to the last one
+    assert np.all(held[:on - int(0.05 * SR)] == 0)                 # the ramp stays inside the silence
+    inside = slice(43200 - 2400, 45600 + 2400)                     # the bridged gap is unchanged
+    assert np.allclose(held[inside], default[inside])
+
+
 # ---------------------------------------------------------------------------
 # splice, gains and diagnostics
 
@@ -279,11 +295,72 @@ def _write_inputs(tmp_path, shift=50.0, gain_db=None, gain_note=2):
     return wav, nd / "notes.json", tmp_path / "edits.json"
 
 
-def _praat_cents(y, a, b):
+def _praat_cents(y, a, b, floor=100):
     import parselmouth
-    p = parselmouth.Sound(y[int(a * SR):int(b * SR)], sampling_frequency=SR).to_pitch(0.01, 100, 600)
+    p = parselmouth.Sound(y[int(a * SR):int(b * SR)], sampling_frequency=SR).to_pitch(0.01, floor, 600)
     f = p.selected_array["frequency"]
     return float(np.median(1200 * np.log2(f[f > 0] / 440) + 6900))
+
+
+def _write_low_note_inputs(tmp_path, low_flags=()):
+    """8 s at 220 Hz, then 0.15 s at 120 Hz (under 2 % of the voiced frames), both edited."""
+    n = int(9.0 * SR)
+    t = np.arange(n) / SR
+    y = 0.0005 * np.random.default_rng(4).standard_normal(n)
+    track = np.zeros(900)
+    spans = ((0.3, 8.3, 220.0), (8.4, 8.55, 120.0))
+    for a, b, f in spans:
+        env = np.clip(np.minimum(t - a, b - t) / 0.02, 0, 1)
+        y += env * 0.2 * sum(np.sin(2 * np.pi * h * f * t) / h for h in range(1, 8))
+        track[int(round(a / 0.01)):int(round(b / 0.01))] = f
+    wav = tmp_path / "vocal.wav"
+    sf.write(wav, y, SR, subtype="PCM_24")
+    nd = tmp_path / "notes"
+    nd.mkdir()
+    frames = {"start_s": 0.0, "hop_s": 0.01, "f0_hz": track.tolist(), "salience": (track > 0).astype(float).tolist(),
+              "praat_hz": track.tolist()}
+    (nd / "frames.json").write_text(json.dumps(frames), encoding="utf-8")
+    notes = [{"id": i + 1, "start_s": a, "end_s": b, "dur_s": round(b - a, 2), "onset_kind": "after_silence",
+              "energy_onset_s": a, "centre_midi": 69 + 12 * np.log2(f / 440), "iqr_c": 5.0, "vibrato_rate_hz": None,
+              "flags": list(low_flags) if i else []} for i, (a, b, f) in enumerate(spans)]
+    report = {"schema_version": 2, "tool": "vocal_notes", "input": {"path": str(wav), "content_hash": content_hash(wav)},
+              "frames_file": {"name": "frames.json", "sha256": _sha(nd / "frames.json")}, "notes": notes, "segments": []}
+    (nd / "notes.json").write_text(json.dumps(report), encoding="utf-8")
+    rows = [{"id": 1, "start_s": 0.3, "end_s": 8.3, "status": "edit", "shift_c": 20.0},
+            {"id": 2, "start_s": 8.4, "end_s": 8.55, "status": "edit", "shift_c": 50.0}]
+    edits = {"schema_version": 1, "tool": "vocal_reference", "kind": "proposal",
+             "source": {"cover_notes_sha256": _sha(nd / "notes.json")}, "notes": rows}
+    (tmp_path / "edits.json").write_text(json.dumps(edits), encoding="utf-8")
+    return wav, nd / "notes.json", tmp_path / "edits.json"
+
+
+def test_tool_renders_a_short_low_edited_note_with_its_own_floor(tmp_path):
+    # the region's pitch floor comes from its 2nd percentile (0.75 x 220 Hz), so a short note below it
+    # was resynthesised at a harmonic or left unshifted (stage 6, 신호등 note 369). Lowering the
+    # whole region's floor changed the other notes' render (new crossfade dips), so the low note
+    # gets a second render with a lower floor, used only around it.
+    wav, notes, edits = _write_low_note_inputs(tmp_path)
+    report = ve.vocal_edit(wav, notes, edits, tmp_path / "out")
+    y, _ = sf.read(tmp_path / "out" / "edited.wav")
+    x, _ = sf.read(wav)
+    region = report["regions"][0]
+    assert region["praat_floor_hz"] == 165                     # the region keeps its own floor
+    assert region["low_floor_hz"] <= 0.75 * 120 + 1 and region["low_floor_notes"] == [2]
+    assert _praat_cents(y, 8.43, 8.52, floor=75) - _praat_cents(x, 8.43, 8.52, floor=75) == pytest.approx(50, abs=8)
+    assert _praat_cents(y, 2.0, 6.0) - _praat_cents(x, 2.0, 6.0) == pytest.approx(20, abs=5)
+
+
+def test_tool_gives_no_second_render_to_a_low_note_praat_hears_as_unvoiced(tmp_path):
+    # with no pitch for Praat to lock onto there is no harmonic to come out at (신호등 notes 334, 544)
+    wav, notes, edits = _write_low_note_inputs(tmp_path, low_flags=("short", "praat_unvoiced"))
+    report = ve.vocal_edit(wav, notes, edits, tmp_path / "out")
+    assert "low_floor_hz" not in report["regions"][0]
+
+
+def test_tool_regions_without_low_notes_have_no_second_render(tmp_path):
+    wav, notes, edits = _write_inputs(tmp_path, shift=50.0)
+    report = ve.vocal_edit(wav, notes, edits, tmp_path / "out")
+    assert all("low_floor_hz" not in g for g in report["regions"])
 
 
 def test_tool_shifts_the_edited_note_and_leaves_the_rest_alone(tmp_path):

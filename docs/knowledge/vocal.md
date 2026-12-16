@@ -71,6 +71,53 @@ Strength values are tool settings, not universal subtle/pop standards. The pitch
 tracker and scale quantization can make wrong decisions. Review note transitions,
 consonants, vibrato, and artifacts, and keep unreviewed correction provisional.
 
+### Note edits against the original's melody (one song's listening rounds)
+
+Source: the user's full-song listening of stage-6 rounds 1-5 on 신호등 (one
+song, one singer; `covers/신호등/experiments/stage6/*/listening_feedback.json`)
+and the measurements behind each round. Evidence type: user-reported listening
+plus measurement. Scope: observations from one song, carried into
+`tools/vocal_reference.py --backing` as rules to re-test on the next song, not
+established practice. Recorded 2026-12-11, last updated 2026-12-16: the user
+settled on round 5 for the pitch edit, without notes on single spots and without
+stating a preference over the dry take.
+
+- Per-note cent targets taken from the original's stem left many notes between
+  semitones and were heard as worse than the dry take ("틀린 부분이 확실히
+  들림").
+- Phrase-level cent offsets made the key seem to drift ("키가 자꾸 바뀜") and
+  raised whole phrases ("1:23 음 높음").
+- One semitone per note (the nearest, or the original's where the backing
+  supports it) resolved most earlier complaints. The remaining ones were all
+  wrong target semitones:
+  - a note with no clear original reference, about half a semitone off, put on
+    a semitone the original does not sing in that passage (C natural in a
+    B-major line) -> choose among the semitones the original sings nearby;
+  - a 120 c limit measured to the original's semitone instead of its pitch
+    blocked a move the backing supported -> measure to the nearer of the two;
+  - a passage sung a semitone under the original over several notes, where a
+    per-note backing check moved some notes to the original's line and left the
+    rest on the singer's, heard as "matched to another part" -> inside such a
+    run, follow the original.
+- A long note the original sings unsteadily (no clear target) stayed on the
+  singer's semitone although the original leaned to the neighbouring one and
+  the backing held that one but not the singer's (2:20, "번갈아가며") -> when the
+  backing all but rejects the chosen semitone and strongly supports the one the
+  original leans to, take that one.
+- One shift per note cannot follow movement inside a long note: the singer's
+  rise at the end of a 0.78 s note (2:10, "건반처럼") was pushed down with the
+  rest of the note. Splitting notes is left for when the same complaint
+  recurs; no splitting rule from this one case was general enough (it changed
+  spots heard as fine).
+- First syllables that started half-shifted were heard as unstable first words
+  -> the full shift from the first sound after silence (`vocal_edit`
+  `curve.hold_ms`).
+- The run thresholds (2 s, 60 %, 4 notes) were chosen on this song's feedback:
+  they move two of the three notes that differ from the original in the flagged
+  passage (the third has only three paired notes within 2 s) and none in the six
+  spots heard as fine. Check them against the next listening round and the next
+  song before trusting them.
+
 ### De-esser behavior
 
 The standalone `apply_deesser.py` skips processing when the sibilance band

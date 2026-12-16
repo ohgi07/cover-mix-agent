@@ -131,7 +131,7 @@ Mixing and comparison:
 Analysis:
 - `tools/analyze.py` — loudness, peaks, stereo, spectrum, hum, vocal sibilance/pitch/plosive metrics.
 - `tools/vocal_notes.py` — RMVPE note analysis of one vocal (needs the ONNX model; slow, about 1.1 GB; never alongside a render).
-- `tools/vocal_reference.py` — aligns a cover vocal to the original's vocal (two vocal_notes outputs) and proposes per-note pitch targets (a proposal, not an edit).
+- `tools/vocal_reference.py` — aligns a cover vocal to the original's vocal (two vocal_notes outputs) and proposes per-note pitch targets (a proposal, not an edit); with `--backing`, semitone targets for vocal_edit checked against listening expectations.
 
 Delivery:
 - `tools/codec_roundtrip.py` — encode/decode with the local ffmpeg and measure decoded peaks.
