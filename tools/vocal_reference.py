@@ -51,6 +51,12 @@ every note goes to a semitone of the A440 grid, which edits.json alone does not 
   mean 1; a semitone's support is the mean within +-20 c. The backing and the original's stem are
   taken to share one timeline: backing time = cover time - offset (--backing-offset-s, default
   the global offset).
+  --second-opinion adds an independent alignment that pairs whole notes in order instead of frames,
+  may leave notes out on either side, and abstains when the evidence is weak (note_level_opinions).
+  Where it commits, its semitone is the target; elsewhere the rules above decide. Each row of
+  edits_snap.json then holds both answers (frame_level: what the rules above give alone; note_level)
+  and review: true when the two name different semitones, or the note-level method abstains on a
+  steady note. Its weights are heuristics that were only checked on synthetic covers.
   --expect checks listening expectations against a reviewed edit file: "keep" (notes in a span
   heard as fine keep that file's targets) and "change" (a span heard as wrong gets at least
   min_notes different targets). Spans are heard times: seconds on the backing's timeline (the
@@ -64,7 +70,8 @@ Targets come from a separated stem and a heuristic alignment: listen before appl
 
 Usage:
   python tools/vocal_reference.py cover/notes.json original/notes.json --output-dir DIR
-      [--band-ms 500] [--max-offset-s 10] [--backing mr.wav [--backing-offset-s S] [--expect FILE]]
+      [--band-ms 500] [--max-offset-s 10]
+      [--backing mr.wav [--backing-offset-s S] [--second-opinion] [--expect FILE]]
 """
 
 from __future__ import annotations
@@ -100,6 +107,16 @@ SNAP = {"min_steady_s": 0.1, "max_steady_iqr_c": 80.0, "min_shift_c": 10.0, "nea
         "set_window_s": 4.0, "set_wide_s": 8.0, "set_share": 0.05, "set_min_classes": 3,
         "set_max_c": 100.0, "clash_low": 0.5, "clash_high": 2.0, "clash_share": 0.4, "clash_min_voiced": 0.5,
         "chroma_hz": [80.0, 2000.0], "chroma_sigma_c": 8.0, "support_band_c": 20}
+# the note-level second opinion: pair rewards (log duration ratio, semitones, log onset-interval
+# ratios), the lag vote, the local clock, and the support a move to another semitone needs
+NOTE_LEVEL = {"pair_reward": 2.0, "duration_cap": 2.0, "pitch_weight": 0.4, "pitch_cap_semitones": 3.0,
+              "interval_weight": 0.65, "interval_par": 0.35, "interval_cap": 0.85, "first_pass_cost": 0.32,
+              "lag_bonus": 0.75, "lag_width_s": 0.35, "lag_bin_s": 0.025, "lag_smooth_bins": 4,
+              "clock_pairs": 11, "clock_reward": 0.65, "clock_scale_s": 0.15, "clock_cap": 4.0,
+              "fragment_pitch_c": 40.0, "fragment_gap_s": 0.05, "full_margin": 1.25, "context_notes": 4,
+              "context_weight": 2.25, "pitch_spread_limit": 1.55, "grid_weight": 2.6, "backing_weight": 0.22,
+              "min_support": 0.65, "min_spread_factor": 0.25, "max_shift_semitones": 2.0,
+              "backing_hz": [90.0, 1500.0], "backing_hop_s": 0.1}
 # vocal_edit settings for semitone edits: no steadying, every note its own target, full shift from
 # the first sound after silence (the stage-6 choices)
 SNAP_EDIT_SETTINGS = {"steady": {"drift_keep": 1.0, "vibrato_keep": 1.0}, "attach": {"max_s": 0.0},
@@ -432,6 +449,205 @@ def reference_targets(cover: Track, original: Track, alignment: dict | None = No
 
 
 # ---------------------------------------------------------------------------
+# Second opinion: note-level alignment
+# ---------------------------------------------------------------------------
+# Written from the method of an independently developed aligner (the Codex R&D task of 2026-12-16,
+# docs/superpowers/specs/2026-12-16-codex-collaboration.md section 4): it shares the inputs with the
+# frame-level steps above, not their path, pairs or targets, so the two fail in different places.
+
+def _note_arrays(track: Track) -> dict:
+    """Starts, ends, lengths (s), centres (semitones) and how far each note is from one held pitch."""
+    start = np.array([round(q["a"] * HOP_S, 3) for q in track.notes], dtype=float)
+    end = np.array([round(q["b"] * HOP_S, 3) for q in track.notes], dtype=float)
+    centre = np.array([round(q["centre_c"] / 100, 3) for q in track.notes], dtype=float)
+    spread = np.full(len(start), 2.0)                    # no usable frames: as doubtful as a wide note
+    for i, q in enumerate(track.notes):
+        x = track.cents[q["a"]:q["b"]] / 100
+        x = x[np.isfinite(x)]
+        if len(x) >= 2:
+            q1, median, q3 = np.percentile(x, [25, 50, 75])
+            spread[i] = max(q3 - q1, abs(median - centre[i]))
+    return {"start": start, "end": end, "len": np.maximum(end - start, HOP_S), "centre": centre, "spread": spread}
+
+
+def _prefix_scores(w: np.ndarray) -> np.ndarray:
+    """Best score of an ordered one-to-one pairing for every pair of prefixes (unpaired notes score 0)."""
+    f = np.zeros((w.shape[0] + 1, w.shape[1] + 1))
+    for i, row in enumerate(w):
+        np.maximum.accumulate(np.maximum(f[i, 1:], f[i, :-1] + row), out=f[i + 1, 1:])
+    return f
+
+
+def _ordered_pairs(w: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """The original note paired with each cover note (-1: none) and the prefix scores."""
+    f = _prefix_scores(w)
+    i, j = w.shape
+    hit = np.full(i, -1, int)
+    while i and j:
+        if f[i, j] == f[i - 1, j]:
+            i -= 1
+        elif f[i, j] == f[i, j - 1]:
+            j -= 1
+        else:
+            i, j = i - 1, j - 1
+            hit[i] = j
+    return hit, f
+
+
+def _clock(c: dict, o: dict, hit: np.ndarray) -> np.ndarray:
+    """Original minus cover time at every cover onset: running median over the paired notes."""
+    paired = np.flatnonzero(hit >= 0)
+    if not len(paired):
+        return np.zeros(len(hit))
+    n = NOTE_LEVEL["clock_pairs"]
+    delta = np.pad(o["start"][hit[paired]] - c["start"][paired], n // 2, mode="edge")
+    smooth = np.median(np.lib.stride_tricks.sliding_window_view(delta, n), axis=1)
+    return np.interp(c["start"], c["start"][paired], smooth)
+
+
+def _pair_notes(c: dict, o: dict) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """(hit, margin, clock): the pairing, how much worse the best path without each pair is, and
+    the local time difference. Two passes: the second replaces the lag vote by the first's clock."""
+    k = NOTE_LEVEL
+    reward = k["pair_reward"] - np.minimum(k["duration_cap"], np.abs(np.log(c["len"][:, None] / o["len"])))
+    apart = np.abs((c["centre"][:, None] - o["centre"] + 6) % 12 - 6)
+    reward -= k["pitch_weight"] * np.minimum(apart, k["pitch_cap_semitones"])
+    for side in (-1, 1):                                 # the intervals to the next and the previous onset
+        x = np.abs(np.roll(c["start"], side) - c["start"])
+        y = np.abs(np.roll(o["start"], side) - o["start"])
+        mismatch = np.abs(np.log((x[:, None] + 0.01) / (y + 0.01)))
+        edge = 0 if side == 1 else -1
+        mismatch[edge, :] = mismatch[:, edge] = k["interval_par"]
+        reward += k["interval_weight"] * (k["interval_par"] - np.minimum(mismatch, k["interval_cap"]))
+
+    first = reward - k["first_pass_cost"]
+    lags = o["start"] - c["start"][:, None]
+    bins = np.rint(lags * round(1 / k["lag_bin_s"])).astype(int)
+    votes = np.bincount((bins - bins.min()).ravel(), weights=np.maximum(0.0, first).ravel())
+    w = 3 * k["lag_smooth_bins"]
+    smooth = np.convolve(votes, np.exp(-0.5 * (np.arange(-w, w + 1) / k["lag_smooth_bins"]) ** 2))
+    lag = (np.argmax(smooth) - w + bins.min()) / round(1 / k["lag_bin_s"])
+    hit, _ = _ordered_pairs(first + k["lag_bonus"] * np.exp(-0.5 * ((lags - lag) / k["lag_width_s"]) ** 2))
+
+    mid_c, mid_o = (c["end"] + c["start"]) * 0.5, (o["end"] + o["start"]) * 0.5
+    late = np.abs((mid_c + _clock(c, o, hit))[:, None] - mid_o)
+    reward = reward + k["clock_reward"] - np.minimum(late / k["clock_scale_s"], k["clock_cap"])
+    hit, f = _ordered_pairs(reward)
+    suffix = _prefix_scores(reward[::-1, ::-1])[::-1, ::-1]
+    through = f[:-1, :-1] + reward + suffix[1:, 1:]      # best path through each pair
+    paired = np.flatnonzero(hit >= 0)
+    through[paired, hit[paired]] = -np.inf
+    without = (f[:-1, :] + suffix[1:, :]).max(axis=1)    # best path that leaves the cover note out
+    margin = np.maximum(0, f[-1, -1] - np.maximum(without, through.max(axis=1)))
+    return hit, margin, _clock(c, o, hit)
+
+
+def _join_fragments(c: dict, o: dict, hit: np.ndarray, margin: np.ndarray, clock: np.ndarray) -> np.ndarray:
+    """Give an unpaired piece of a held note its neighbour's original note when the two pieces
+    together fit it better (updates hit and margin). Returns the original onset per cover note."""
+    k = NOTE_LEVEL
+    onset = np.full(len(hit), np.nan)
+    good = hit >= 0
+    onset[good] = o["start"][hit[good]]
+    used = set()
+    for i in np.flatnonzero(~good):
+        for n in (i - 1, i + 1):
+            if not (0 <= n < len(hit) and good[n]) or n in used:
+                continue
+            j, (a, b) = hit[n], sorted((i, n))
+            if (abs(c["centre"][a] - c["centre"][b]) > k["fragment_pitch_c"] / 100
+                    or abs(c["start"][b] - c["end"][a]) > k["fragment_gap_s"]):
+                continue
+            span = c["end"][b] - c["start"][a]
+            misfit = abs(span - o["len"][j]) + abs(c["start"][a] + clock[a] - o["start"][j])
+            if misfit >= abs(c["len"][n] - o["len"][j]):
+                continue
+            hit[i] = j
+            onset[a] = o["start"][j]
+            onset[b] = o["start"][j] + o["len"][j] * (c["start"][b] - c["start"][a]) / span
+            margin[a] = margin[b] = max(margin[n], 1.0 - misfit / o["len"][j])
+            used.add(n)
+            break
+    return onset
+
+
+def backing_classes(x: np.ndarray, sr: int, spans: list[tuple[float, float]]) -> np.ndarray:
+    """The backing's spectral peaks per pitch class (strongest = 1 in each 200 ms frame), averaged
+    over each span of backing seconds; zeros outside the file."""
+    lo_hz, hi_hz = NOTE_LEVEL["backing_hz"]
+    hop = max(1, round(sr * NOTE_LEVEL["backing_hop_s"]))
+    size = 1 << (2 * hop - 1).bit_length()
+    window = np.hanning(2 * hop).astype("f")
+    freq = np.fft.rfftfreq(size, 1.0 / sr)
+    bins = np.flatnonzero((freq >= lo_hz) & (freq < hi_hz) & (freq < sr / 2))
+    midi = 69 + 12 * np.log2(freq[bins] / 440)
+    classes = np.rint(midi).astype(int) % 12
+    weight = np.maximum(0, 1 - 2 * np.abs(midi - np.rint(midi)))
+    frames = np.zeros((len(x) // hop + 2, 12))           # frame k is centred on k * hop
+    for k, a in enumerate(range(0, max(len(x) - hop, 1), hop), 1):
+        block = x[a:a + 2 * hop]
+        y = np.abs(np.fft.rfft(np.pad(block, (0, 2 * hop - len(block))) * window, n=size))
+        peak = (y[bins] > y[bins - 1]) & (y[bins] >= y[bins + 1])
+        frames[k] = np.bincount(classes[peak], weights=weight[peak] * y[bins[peak]], minlength=12)
+    frames /= np.maximum(frames.max(axis=1, keepdims=True), 1e-6)
+    step = hop / sr
+    out = np.zeros((len(spans), 12))
+    for i, (t0, t1) in enumerate(spans):
+        a, b = int(np.ceil(t0 / step)), int(np.ceil(t1 / step))
+        if a == b:
+            a = round((t1 + t0) * 0.5 / step)
+            b = a + 1
+        if 0 <= a < len(frames):
+            out[i] = frames[a:b].mean(axis=0)
+    return out
+
+
+def note_level_opinions(cover: Track, original: Track, classes: np.ndarray | None = None) -> dict[int, dict]:
+    """{cover note id: {semitone (None = abstains), reason, ref_start_s}} from pairing whole notes.
+    classes: backing_classes over the original's notes; it can only count against a semitone."""
+    k = NOTE_LEVEL
+    c, o = _note_arrays(cover), _note_arrays(original)
+    if not len(c["start"]) or not len(o["start"]):
+        return {q["id"]: {"semitone": None, "reason": "no counterpart", "ref_start_s": None} for q in cover.notes}
+    hit, margin, clock = _pair_notes(c, o)
+    onset = _join_fragments(c, o, hit, margin, clock)
+    ref = np.rint(o["centre"])
+    off = np.full(len(hit), np.nan)                      # sung minus the original's semitone, octave-folded
+    paired = np.flatnonzero(hit >= 0)
+    off[paired] = (c["centre"][paired] - ref[hit[paired]] + 6) % 12 - 6
+    out = {}
+    for i, (q, j) in enumerate(zip(cover.notes, hit)):
+        if j < 0:
+            out[q["id"]] = {"semitone": None, "reason": "no counterpart", "ref_start_s": None}
+            continue
+        sung = float(c["centre"][i])
+        semitone = int(round(sung - off[i]))
+        # a neighbourhood with large, uneven differences sings another melody; an even one is sung off
+        near = off[max(0, i - k["context_notes"]):i + k["context_notes"] + 1]
+        uneven = np.clip(np.abs(near - np.median(near[np.isfinite(near)])) * 2, 0.0, 1.0)
+        other = np.mean(np.nan_to_num(np.clip(np.abs(near) - 1.0, 0.0, 1.0) * uneven, nan=0.5))
+        factors = {
+            "competing alignment": min(1.0, margin[i] / k["full_margin"]),
+            "different local melody": max(0.0, 1 - k["context_weight"] * other),
+            "mixed or unstable pitch": np.clip(k["pitch_spread_limit"] - max(c["spread"][i], o["spread"][j]), 0.0, 1.0),
+            "original between semitones": min(1.0, k["grid_weight"] * (0.5 - abs(o["centre"][j] - ref[j])))}
+        backing = 0.0 if classes is None else min(0.0, classes[j, semitone % 12] - classes[j, round(sung) % 12])
+        evidence = np.prod(list(factors.values())) ** 0.5
+        support = evidence + k["backing_weight"] * backing
+        same = semitone == round(sung)
+        reason = None
+        if abs(semitone - sung) > k["max_shift_semitones"]:
+            reason = f"more than {k['max_shift_semitones']:g} semitones off"
+        elif not same and support < k["min_support"]:
+            reason = "backing favours the sung pitch" if evidence >= k["min_support"] else min(factors, key=factors.get)
+        elif same and factors["mixed or unstable pitch"] < k["min_spread_factor"]:
+            reason = "mixed or unstable pitch"
+        out[q["id"]] = {"semitone": None if reason else semitone, "reason": reason or "matched",
+                        "ref_start_s": round(float(onset[i]), 3)}
+    return out
+
+
+# ---------------------------------------------------------------------------
 # Semitone targets with the backing
 # ---------------------------------------------------------------------------
 
@@ -473,13 +689,15 @@ def semitone_shares(track: Track) -> Callable[[float, float], dict | None]:
 
 def snap_targets(rows: list[dict], original_notes: list[dict], chroma_of: Callable[[float, float], np.ndarray],
                  offset_s: float, settings: dict | None = None,
-                 original_shares: Callable[[float, float], dict | None] | None = None) -> list[dict]:
+                 original_shares: Callable[[float, float], dict | None] | None = None,
+                 opinions: dict[int, dict] | None = None) -> list[dict]:
     """Semitone targets for reference_targets rows (cover timeline). original_notes: start_s, end_s,
     centre_midi, flags on the original's timeline, shared with the backing; backing time = cover
     time - offset_s. original_shares(t0, t1): {semitone: share of the original's voiced frames} over
     original seconds [t0, t1), or None when too little is voiced; a row is read there through its
     ref_start_s (the alignment), else through offset_s. Returns rows for vocal_edit: status edit
-    (shift_c) or unshifted."""
+    (shift_c) or unshifted. opinions (note_level_opinions): its semitone wins where it has one; the
+    rows then also hold frame_level (the answer without it), note_level, review and review_reason."""
     s = {**SNAP, **(settings or {})}
     onotes = [q for q in original_notes if "unstable" not in (q.get("flags") or [])]
     band = np.arange(-s["support_band_c"], s["support_band_c"] + 1)
@@ -552,29 +770,54 @@ def snap_targets(rows: list[dict], original_notes: list[dict], chroma_of: Callab
             if (lean is not None and abs(lean - semitone) == 1 and abs(lean - c) * 100 <= s["max_original_c"]
                     and support(r, semitone) < s["clash_low"] and support(r, lean) >= s["clash_high"]):
                 semitone, why = lean, "the original leans there, the backing rejects the other"
-        shift = (semitone - c) * 100
+        return shift_to(r, semitone, why)
+
+    def shift_to(r, semitone, why):
+        shift = (semitone - r["cover_midi"]) * 100
         return (shift, why) if abs(shift) >= s["min_shift_c"] else (0.0, why + ", under 10 c")
 
-    rule = {r["id"]: choose(r) for r in rows if steady(r)}
-    anchors = [r for r in rows if r["id"] in rule]
-    for r in rows:
-        if r["id"] in rule:
-            continue
-        if abs(r["cover_midi"] - round(r["cover_midi"])) * 100 <= s["near_c"]:
-            shift, why = choose(r)
-            rule[r["id"]] = (shift, "short/unsteady, " + why)
-            continue
-        gaps = [(min(abs(q["start_s"] - r["end_s"]), abs(r["start_s"] - q["end_s"])), q) for q in anchors]
-        gap, near = min(gaps, key=lambda g: g[0]) if gaps else (None, None)
-        rule[r["id"]] = ((rule[near["id"]][0], f"follows note {near['id']}") if gap is not None and gap <= s["follow_s"]
-                         else (0.0, "short/unsteady, no steady note within 0.3 s"))
-    out = []
-    for r in rows:
+    anchors = [r for r in rows if steady(r)]
+
+    def settle(decided):
+        """{id: (shift, rule)} for every row; decided: the notes already settled."""
+        rule = {**{r["id"]: choose(r) for r in anchors if r["id"] not in decided}, **decided}
+        for r in rows:
+            if r["id"] in rule:
+                continue
+            if abs(r["cover_midi"] - round(r["cover_midi"])) * 100 <= s["near_c"]:
+                shift, why = choose(r)
+                rule[r["id"]] = (shift, "short/unsteady, " + why)
+                continue
+            gaps = [(min(abs(q["start_s"] - r["end_s"]), abs(r["start_s"] - q["end_s"])), q) for q in anchors]
+            gap, near = min(gaps, key=lambda g: g[0]) if gaps else (None, None)
+            rule[r["id"]] = ((rule[near["id"]][0], f"follows note {near['id']}")
+                             if gap is not None and gap <= s["follow_s"]
+                             else (0.0, "short/unsteady, no steady note within 0.3 s"))
+        return rule
+
+    def out_row(r, rule):
         shift, why = rule[r["id"]]
         shift = round(shift, 1)
-        out.append({**{k: r[k] for k in ("id", "start_s", "end_s", "dur_s", "cover_midi")},
-                    "proposal_status": r["status"], "status": "edit" if shift else "unshifted",
-                    "shift_c": shift, "snap_rule": why})
+        return {**{k: r[k] for k in ("id", "start_s", "end_s", "dur_s", "cover_midi")},
+                "proposal_status": r["status"], "status": "edit" if shift else "unshifted",
+                "shift_c": shift, "snap_rule": why}
+
+    frame_rule = settle({})
+    if opinions is None:
+        return [out_row(r, frame_rule) for r in rows]
+    rule = settle({r["id"]: shift_to(r, opinions[r["id"]]["semitone"], "note-level alignment") for r in rows
+                   if opinions[r["id"]]["semitone"] is not None})
+    out = []
+    for r in rows:
+        alone, opinion = out_row(r, frame_rule), opinions[r["id"]]
+        semitone = round(r["cover_midi"] + alone["shift_c"] / 100)
+        if opinion["semitone"] is None:
+            reason = "no note-level answer" if steady(r) else None
+        else:
+            reason = "disagree" if opinion["semitone"] != semitone else None
+        out.append({**out_row(r, rule), "review": reason is not None, "review_reason": reason,
+                    "frame_level": {"semitone": semitone, "shift_c": alone["shift_c"], "snap_rule": alone["snap_rule"]},
+                    "note_level": dict(opinion)})
     return out
 
 
@@ -622,12 +865,13 @@ def _settings(band_ms: float, max_offset_s: float) -> dict:
 
 def vocal_reference(cover_notes: Path, original_notes: Path, output_dir: Path, band_ms: float = BAND_MS,
                     max_offset_s: float = MAX_OFFSET_S, backing: Path | None = None,
-                    backing_offset_s: float | None = None, expect: Path | None = None) -> dict:
+                    backing_offset_s: float | None = None, expect: Path | None = None,
+                    second_opinion: bool = False) -> dict:
     t_start = time.perf_counter()
     if not band_ms > 0 or not max_offset_s > 0:
         raise ValueError("band_ms and max_offset_s must be positive")
-    if (backing_offset_s is not None or expect is not None) and backing is None:
-        raise ValueError("--backing-offset-s and --expect need --backing")
+    if (backing_offset_s is not None or expect is not None or second_opinion) and backing is None:
+        raise ValueError("--backing-offset-s, --second-opinion and --expect need --backing")
     cover, cover_src = load_track(cover_notes)
     original, original_src = load_track(original_notes)
     al = align(cover, original, band_ms, max_offset_s)
@@ -675,8 +919,14 @@ def vocal_reference(cover_notes: Path, original_notes: Path, output_dir: Path, b
         offset = float(al["offset"]["offset_s"] if backing_offset_s is None else backing_offset_s)
         onotes = [{"start_s": q["a"] * HOP_S, "end_s": q["b"] * HOP_S, "centre_midi": q["centre_c"] / 100,
                    "flags": q["flags"]} for q in original.notes]
-        snap = snap_targets(rows, onotes, backing_chroma(x.mean(axis=1), sr), offset,
-                            original_shares=semitone_shares(original))
+        x = x.mean(axis=1)
+        opinions = None
+        if second_opinion:
+            lead = al["offset"]["offset_s"] - offset      # backing time = original time + this
+            opinions = note_level_opinions(cover, original, backing_classes(x, sr, [
+                (round(q["start_s"], 3) + lead, round(q["end_s"], 3) + lead) for q in onotes]))
+        snap = snap_targets(rows, onotes, backing_chroma(x, sr), offset,
+                            original_shares=semitone_shares(original), opinions=opinions)
         counts: dict = {}
         for n in snap:
             key = "follows" if n["snap_rule"].startswith("follows") else n["snap_rule"].split(",")[0]
@@ -692,12 +942,24 @@ def vocal_reference(cover_notes: Path, original_notes: Path, output_dir: Path, b
             "summary": {"notes": len(snap), "moved": sum(n["status"] == "edit" for n in snap), "rules": counts},
             "notes": snap,
         }
+        if second_opinion:
+            reasons = [n["review_reason"] for n in snap]
+            committed = sum(n["note_level"]["semitone"] is not None for n in snap)
+            summary = {"committed": committed, "abstained": len(snap) - committed,
+                       "disagree": reasons.count("disagree"),
+                       "abstained_on_steady": reasons.count("no note-level answer"),
+                       "review": sum(n["review"] for n in snap)}
+            snap_doc["second_opinion"] = {"rules": NOTE_LEVEL, "summary": summary}
         if expect is not None:
             snap_doc["expectations"] = check_expectations(snap, expect, cover_src["notes_sha256"], offset)
         (output_dir / "edits_snap.json").write_text(json.dumps(snap_doc, indent=1, allow_nan=False, ensure_ascii=False),
                                                     encoding="utf-8")
         print(f"semitone targets: {snap_doc['summary']['moved']} of {len(snap)} notes moved, backing offset "
               f"{offset:+.3f} s, rules {counts}")
+        if second_opinion:
+            print(f"second opinion: decided {summary['committed']} notes, abstained on {summary['abstained']}; to review "
+                  f"{summary['review']} ({summary['disagree']} disagree, {summary['abstained_on_steady']} steady notes "
+                  f"without its answer)")
         if expect is not None:
             ex = snap_doc["expectations"]
             print(f"expectations: {ex['passed']} passed, {ex['failed']} failed")
@@ -753,12 +1015,15 @@ def main() -> None:
     parser.add_argument("--backing", type=Path, help="The backing (MR) audio: also write semitone targets, edits_snap.json")
     parser.add_argument("--backing-offset-s", type=float,
                         help="Cover time = backing time + this (default: the global offset to the original)")
+    parser.add_argument("--second-opinion", action="store_true",
+                        help="Let an independent note-level alignment decide the semitone where it commits, and flag "
+                             "the notes to review (with --backing; default off)")
     parser.add_argument("--expect", type=Path, help="Listening expectations JSON to check the semitone targets against")
     args = parser.parse_args()
     try:
         vocal_reference(args.cover_notes, args.original_notes, args.output_dir, band_ms=args.band_ms,
                         max_offset_s=args.max_offset_s, backing=args.backing, backing_offset_s=args.backing_offset_s,
-                        expect=args.expect)
+                        expect=args.expect, second_opinion=args.second_opinion)
     except (ValueError, FileNotFoundError) as exc:
         parser.error(str(exc))
 

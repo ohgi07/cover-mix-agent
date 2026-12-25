@@ -370,3 +370,164 @@ def test_tool_refuses_expectations_from_another_take(tmp_path):
         {"kind": "keep", "span_s": [0.0, 16.0], "from": "other.json", "quote": "fine"}]}), encoding="utf-8")
     with pytest.raises(ValueError, match="another take"):
         vr.vocal_reference(cover, original, tmp_path / "out", backing=backing, expect=expect)
+
+
+# ---------------------------------------------------------------------------
+# Second opinion: note-level alignment (--second-opinion)
+# ---------------------------------------------------------------------------
+
+def _opinion(semitone=None, reason="matched"):
+    return {"semitone": semitone, "reason": reason, "ref_start_s": None if semitone is None else 1.0}
+
+
+def _snap2(rows, chroma, opinions, original=()):
+    return {r["id"]: r for r in vr.snap_targets(rows, list(original), chroma, 0.0, opinions=opinions)}
+
+
+def test_second_opinion_decides_where_it_commits_and_the_current_rules_elsewhere():
+    rows = [_row(1, 1.0, 60.40, target=61.02), _row(2, 2.0, 62.30, target=62.0), _row(3, 3.0, 64.35, target=64.0)]
+    chroma = _chroma(0, 2, 4)                                        # the backing keeps note 1 on C
+    current = _snap(rows, chroma)
+    got = _snap2(rows, chroma, {1: _opinion(61), 2: _opinion(62), 3: _opinion(None, "competing alignment")})
+    assert current[1]["shift_c"] == pytest.approx(-40, abs=0.1)
+    assert got[1]["shift_c"] == pytest.approx(60, abs=0.1) and got[1]["status"] == "edit"
+    assert got[1]["snap_rule"] == "note-level alignment"
+    assert got[2]["shift_c"] == current[2]["shift_c"] and got[3]["shift_c"] == current[3]["shift_c"]
+    assert got[3]["snap_rule"] == current[3]["snap_rule"]
+
+
+def test_second_opinion_records_both_answers_and_flags_notes_to_review():
+    rows = [_row(1, 1.0, 60.40, target=61.02), _row(2, 2.0, 62.30, target=62.0), _row(3, 3.0, 64.35, target=64.0),
+            _row(4, 9.0, 65.05, status="short", dur=0.06), _row(5, 12.0, 67.10, status="unstable", iqr=120.0)]
+    chroma = _chroma(0, 2, 4)
+    current = _snap(rows, chroma)
+    got = _snap2(rows, chroma, {1: _opinion(61), 2: _opinion(62), 3: _opinion(None, "competing alignment"),
+                                4: _opinion(None, "no counterpart"), 5: _opinion(68)})
+    for i, r in got.items():                                          # the current answer is kept beside the new one
+        assert r["frame_level"] == {"semitone": round(current[i]["cover_midi"] + current[i]["shift_c"] / 100),
+                                    "shift_c": current[i]["shift_c"], "snap_rule": current[i]["snap_rule"]}
+    assert got[1]["note_level"] == _opinion(61)
+    assert got[1]["frame_level"]["semitone"] == 60
+    assert {i: (r["review"], r["review_reason"]) for i, r in got.items()} == {
+        1: (True, "disagree"), 2: (False, None), 3: (True, "no note-level answer"),
+        4: (False, None),                                            # short: an abstention says little
+        5: (True, "disagree")}
+
+
+def test_second_opinion_moves_the_notes_that_follow_a_note_it_moved():
+    rows = [_row(1, 1.0, 60.30, dur=0.4), _row(2, 1.42, 62.45, status="unstable", dur=0.18, iqr=120.0)]
+    got = _snap2(rows, _chroma(0, 2), {1: _opinion(61), 2: _opinion(None, "mixed or unstable pitch")})
+    assert got[1]["shift_c"] == pytest.approx(70, abs=0.1)
+    assert got[2]["shift_c"] == pytest.approx(70, abs=0.1) and "follows note 1" in got[2]["snap_rule"]
+    assert got[2]["frame_level"]["shift_c"] == pytest.approx(-30, abs=0.1)
+
+
+def test_second_opinion_leaves_a_committed_note_within_10_cents_alone():
+    got = _snap2([_row(1, 1.0, 60.08, target=60.0)], _chroma(0), {1: _opinion(60)})[1]
+    assert got["status"] == "unshifted" and got["shift_c"] == 0.0 and got["review"] is False
+
+
+def test_snap_rows_are_unchanged_without_a_second_opinion():
+    rows = [_row(1, 1.0, 60.40, target=61.02)]
+    assert set(_snap(rows, _chroma(0))[1]) == {"id", "start_s", "end_s", "dur_s", "cover_midi", "proposal_status",
+                                              "status", "shift_c", "snap_rule"}
+
+
+def test_note_level_alignment_finds_the_originals_semitone_for_notes_sung_flat():
+    flat = {i: -70 for i in (1, 4, 6, 9, 12, 15)}
+    cover = _track(MELODY, length_s=16.0, shift=_cover_shift, detune=flat)
+    got = vr.note_level_opinions(cover, _track(MELODY))
+    assert [got[i + 1]["semitone"] for i in flat] == [MELODY[i][2] for i in flat]
+    for i, (on, _, _) in enumerate(MELODY):
+        if got[i + 1]["semitone"] is not None:
+            assert got[i + 1]["ref_start_s"] == pytest.approx(on, abs=0.011)
+    assert sum(q["semitone"] is not None for q in got.values()) >= 15
+
+
+def test_note_level_alignment_skips_added_and_missing_notes():
+    added = MELODY[:7] + [(4.75, 0.15, 71)] + MELODY[7:]             # an ad-lib where the original rests
+    original = MELODY
+    cover = [n for n in added if n[0] != 8.0]                        # and one original note left out
+    got = vr.note_level_opinions(_track(cover, length_s=16.0, shift=lambda t: t + 1.0), _track(original))
+    assert got[8] == {"semitone": None, "reason": "no counterpart", "ref_start_s": None}
+    rest = [got[i + 1]["semitone"] for i in range(len(cover)) if i != 7]
+    assert all(s is None or s == m for s, m in zip(rest, [m for k, (_, _, m) in enumerate(cover) if k != 7]))
+    assert sum(s is not None for s in rest) >= 13
+
+
+def test_note_level_alignment_abstains_where_the_cover_sings_another_melody():
+    other = {5: 2, 6: -1, 7: 2, 8: -2, 9: 1, 10: -2}
+    cover = [(on, dur, midi + other.get(i, 0)) for i, (on, dur, midi) in enumerate(MELODY)]
+    got = vr.note_level_opinions(_track(cover, length_s=16.0, shift=lambda t: t + 1.0), _track(MELODY))
+    assert all(got[i + 1]["semitone"] in (None, MELODY[i][2] + step) for i, step in other.items())
+
+
+def test_note_level_alignment_abstains_on_wobbly_notes_and_without_an_original():
+    cover = _track(MELODY, length_s=16.0, shift=lambda t: t + 1.0, wobble={6: 150})
+    assert vr.note_level_opinions(cover, _track(MELODY))[7]["semitone"] is None
+    empty = vr.note_level_opinions(cover, _track([], length_s=2.0))
+    assert len(empty) == len(MELODY) and all(q["semitone"] is None for q in empty.values())
+
+
+def test_the_backing_can_veto_a_note_level_move_but_not_nominate_one():
+    # sung 60 c under E4, nearest D#4; the original holds E4 30 c sharp, so the evidence is only just enough
+    cover = _track(MELODY, length_s=16.0, shift=lambda t: t + 1.0, detune={6: -60})
+    original = _track(MELODY, detune={6: 30})
+    sung, wanted = np.zeros((len(MELODY), 12)), np.zeros((len(MELODY), 12))
+    sung[:, 63 % 12] = wanted[:, 64 % 12] = 1.0
+    free = vr.note_level_opinions(cover, original)
+    assert free[7]["semitone"] == 64
+    held = vr.note_level_opinions(cover, original, sung)[7]
+    assert held["semitone"] is None and held["reason"] == "backing favours the sung pitch"
+    assert vr.note_level_opinions(cover, original, wanted) == free
+
+
+def test_backing_classes_read_the_pitch_classes_over_each_span():
+    sr = 16000
+    t = np.arange(4 * sr) / sr
+    tone = lambda m: np.sin(2 * np.pi * 440 * 2 ** ((m - 69) / 12) * t)
+    x = np.where(t < 2.0, tone(60), tone(64)).astype("float32")
+    got = vr.backing_classes(x, sr, [(0.5, 1.5), (2.5, 3.5), (9.0, 9.5)])
+    assert got.shape == (3, 12)
+    assert got[0].argmax() == 0 and got[1].argmax() == 4 and not got[2].any()
+
+
+def test_tool_adds_a_second_opinion_only_when_asked(tmp_path):
+    cover = _write_notes(tmp_path / "cover", {"melody": MELODY, "length_s": 16.0, "shift": _cover_shift,
+                                              "detune": {1: -60, 3: 30, 9: -70}})
+    original = _write_notes(tmp_path / "original", {"melody": MELODY})
+    backing = _write_backing(tmp_path / "backing.wav")
+    read = lambda d: json.loads((tmp_path / d / "edits_snap.json").read_text(encoding="utf-8"))
+    vr.vocal_reference(cover, original, tmp_path / "plain", backing=backing)
+    vr.vocal_reference(cover, original, tmp_path / "second", backing=backing, second_opinion=True)
+    plain, second = read("plain"), read("second")
+    assert "second_opinion" not in plain and "review" not in plain["notes"][0]
+    assert second["second_opinion"]["rules"] == vr.NOTE_LEVEL
+    s = second["second_opinion"]["summary"]
+    assert s["committed"] + s["abstained"] == len(second["notes"])
+    assert s["review"] == sum(n["review"] for n in second["notes"])
+    for a, b in zip(plain["notes"], second["notes"]):
+        assert b["frame_level"]["shift_c"] == a["shift_c"] and b["frame_level"]["snap_rule"] == a["snap_rule"]
+    first = (tmp_path / "plain" / "edits.json").read_text(encoding="utf-8")
+    again = (tmp_path / "second" / "edits.json").read_text(encoding="utf-8")
+    assert json.loads(first)["notes"] == json.loads(again)["notes"]
+
+
+def test_tool_reads_the_backing_for_the_second_opinion_on_the_backings_own_timeline(tmp_path, monkeypatch):
+    cover = _write_notes(tmp_path / "cover", {"melody": MELODY, "length_s": 16.0, "shift": lambda t: t + 1.0})
+    original = _write_notes(tmp_path / "original", {"melody": MELODY})
+    backing = _write_backing(tmp_path / "backing.wav")
+    seen = []
+    real = vr.backing_classes
+    monkeypatch.setattr(vr, "backing_classes", lambda x, sr, spans: seen.append(list(spans)) or real(x, sr, spans))
+    vr.vocal_reference(cover, original, tmp_path / "a", backing=backing, second_opinion=True)
+    vr.vocal_reference(cover, original, tmp_path / "b", backing=backing, backing_offset_s=0.4, second_opinion=True)
+    assert seen[0][0] == (pytest.approx(0.5), pytest.approx(0.9))      # one timeline with the original
+    assert seen[1][0] == (pytest.approx(1.1), pytest.approx(1.5))      # the backing starts 0.6 s earlier in the cover
+
+
+def test_second_opinion_needs_the_backing(tmp_path):
+    cover = _write_notes(tmp_path / "cover", {"melody": MELODY, "length_s": 16.0, "shift": _cover_shift})
+    original = _write_notes(tmp_path / "original", {"melody": MELODY})
+    with pytest.raises(ValueError, match="--backing"):
+        vr.vocal_reference(cover, original, tmp_path / "out", second_opinion=True)
