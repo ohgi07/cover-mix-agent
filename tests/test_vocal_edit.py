@@ -221,6 +221,33 @@ def test_crossfade_length_is_a_setting():
         assert (ramp[-1] - ramp[0]) / 48 == pytest.approx(ms, abs=1.5)
 
 
+def _two_close_runs():
+    """A tone in two voiced stretches 10 ms apart once padded, and a processed copy that is 60
+    samples early in the first and 60 late in the second, so each stretch needs its own lag."""
+    dry = _tone(1.0)
+    voiced = np.ones(100, bool)
+    voiced[:10] = voiced[90:] = voiced[48:52] = False
+    k = np.arange(len(dry))
+    wet = np.interp(k + np.interp(k / SR, [0.494, 0.496], [60, -60]), k, dry)
+    return dry, wet, np.full(len(dry), 50.0), voiced
+
+
+@pytest.mark.parametrize("ms", [10, 30])
+def test_close_stretches_join_without_a_jump(ms):
+    dry, wet, curve, voiced = _two_close_runs()
+    out, info = ve.splice(dry, wet, curve, voiced, SR, settings={"crossfade_ms": ms})
+    first, second = info["region_lags"]
+    assert (first, second) == (-60, 60)                      # the case: two lags, close together
+    assert np.abs(np.diff(out)).max() < 1.1 * np.abs(np.diff(dry)).max()
+
+
+def test_a_stretch_keeps_its_own_alignment_up_to_its_end():
+    dry, wet, curve, voiced = _two_close_runs()
+    out, _ = ve.splice(dry, wet, curve, voiced, SR)
+    before_the_gap = slice(int(0.470 * SR), int(0.485 * SR))
+    assert np.abs(out - dry)[before_the_gap].max() < 0.02 * np.abs(dry).max()
+
+
 def test_note_gain_reaches_its_value_in_the_middle_and_covers_attached_sounds():
     n = 48000
     spans = [(12000, 24000, 3.0)]                        # note 0.25-0.5 s with its onset consonant

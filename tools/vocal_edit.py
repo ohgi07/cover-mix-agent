@@ -29,7 +29,9 @@ to lock onto); an unedited Praat render gives each render's lag (+-2 ms).
 Splice (round 3): only RMVPE-voiced audio (dilated 15 ms) inside the edit (dilated 20 ms) is
 replaced; each replaced stretch is moved by up to 3 ms to line up with the dry waveform at both
 ends; 5 ms stretches where the processed audio is more than 6 dB above the dry take fall back to
-dry; 10 ms crossfade. Pop countermeasures (off by default): splice.level_match_ms scales the
+dry; 10 ms crossfade. Where two replaced stretches lie closer than the crossfade and alignment
+need, the reads at their two lags are mixed by their crossfade weights, so neither overwrites the
+other's end (until 2026-12-16 the later one did, a waveform step). Pop countermeasures (off by default): splice.level_match_ms scales the
 processed audio to the dry level per 5 ms around each junction and hands over to its own level
 over the same length; splice.crossfade_ms lengthens the crossfade.
 Note gains: gain_db on a note row (+-6 dB, explicit edits only) applies to the note and the
@@ -378,15 +380,25 @@ def splice(dry: np.ndarray, wet: np.ndarray, curve: np.ndarray, voiced_frames: n
     vs = np.asarray(voiced_frames, bool)[np.minimum(np.round(np.arange(n) / hop).astype(int), len(voiced_frames) - 1)]
     edit = _dilate(np.abs(curve) > 0.5, int(s["curve_pad_ms"] / 1000 * sr))
     mb = _dilate(vs, int(s["voiced_pad_ms"] / 1000 * sr)) & edit
-    out_wet, lags = wet.copy(), []
+    fade = np.hanning(int(round(s["crossfade_ms"] / 1000 * sr)))
+    fade = fade / fade.sum()
+    # Each stretch is read at its own lag. share: the crossfade weight of the stretches read so far; a
+    # neighbour may not overwrite samples that carry weight, the two reads are mixed by their weights.
+    out_wet, share, lags = wet.copy(), np.zeros(n), []
+    pad = max(2 * win, len(fade))
     for a, b in _runs(mb):
         wins = [slice(max(0, a - win), min(n, a + win)), slice(max(0, b - win), min(n, b + win))]
         best = max(range(-max_lag, max_lag + 1), key=lambda L: sum(_corr(dry[w], _window(wet, w, L)) for w in wins))
-        lo, hi = max(0, a - 2 * win), min(n, b + 2 * win)
-        out_wet[lo:hi] = _window(wet, slice(lo, hi), best)
+        lo, hi = max(0, a - pad), min(n, b + pad)
+        read = _window(wet, slice(lo, hi), best)
+        inside = np.zeros(b - a + 2 * pad)
+        inside[pad:pad + b - a] = 1.0
+        weight = np.convolve(inside, fade, mode="same")[lo - (a - pad):hi - (a - pad)]
+        before, total = share[lo:hi].copy(), share[lo:hi] + weight
+        mixed = (out_wet[lo:hi] * before + read * weight) / np.where(total > 0, total, 1.0)
+        out_wet[lo:hi] = np.where(before > 0, mixed, read)
+        share[lo:hi] = total
         lags.append(int(best))
-    fade = np.hanning(int(round(s["crossfade_ms"] / 1000 * sr)))
-    fade = fade / fade.sum()
     if s["level_match_ms"] > 0:
         m0 = np.clip(np.convolve(mb.astype(float), fade, mode="same"), 0, 1)
         out_wet = _level_match(dry, out_wet, m0, sr, s["level_match_ms"])
