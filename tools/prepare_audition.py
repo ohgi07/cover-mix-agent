@@ -14,6 +14,33 @@ from _dsp import worst_channel_true_peak_dbfs
 from _recall import content_hash
 
 
+def read_excerpt(source: Path, start: float = 0.0,
+                 duration: float | None = None) -> tuple[np.ndarray, int, int]:
+    """Samples (frames, channels), sample rate and first frame; duration None reads to the end."""
+    info = sf.info(source)
+    first = round(start * info.samplerate)
+    frames = info.frames - first if duration is None else round(duration * info.samplerate)
+    if info.channels not in (1, 2) or frames < 1 or first + frames > info.frames:
+        raise ValueError("Excerpt must fit inside a mono/stereo source")
+    data, sr = sf.read(source, start=first, frames=frames, always_2d=True)
+    if not np.isfinite(data).all():
+        raise ValueError("Excerpt contains nonfinite samples")
+    return data, sr, first
+
+
+def matching_gain_db(data: np.ndarray, sr: int, target_lufs: float) -> tuple[float, float]:
+    """Integrated loudness of the excerpt and the linear gain that brings it to the target."""
+    loudness = float(pyln.Meter(sr).integrated_loudness(data))
+    if not np.isfinite(loudness):
+        raise ValueError("Excerpt is silent or below the loudness gate; choose another section")
+    return loudness, target_lufs - loudness
+
+
+def common_trim_db(true_peaks_dbtp: list[float], tp_ceiling: float) -> float:
+    """One attenuation (<= 0) for every matched clip, set by the highest true peak among them."""
+    return min(0.0, tp_ceiling - 0.01 - max(true_peaks_dbtp))
+
+
 def prepare_audition(before: Path, after: Path, output_dir: Path,
                      start: float = 0.0, duration: float = 30.0,
                      after_start: float | None = None, target_lufs: float = -20.0,
@@ -28,27 +55,17 @@ def prepare_audition(before: Path, after: Path, output_dir: Path,
         raise FileExistsError("Use a new audition directory to preserve earlier comparisons")
     buffers, records = [], []
     for source, offset in ((before, start), (after, after_start)):
-        info = sf.info(source)
-        frames = round(duration * info.samplerate)
-        first = round(offset * info.samplerate)
-        if info.channels not in (1, 2) or first + frames > info.frames:
-            raise ValueError("Excerpt must fit inside a mono/stereo source")
-        data, sr = sf.read(source, start=first, frames=frames, always_2d=True)
-        if not np.isfinite(data).all():
-            raise ValueError("Excerpt contains nonfinite samples")
-        loudness = float(pyln.Meter(sr).integrated_loudness(data))
-        if not np.isfinite(loudness):
-            raise ValueError("Excerpt is silent or below the loudness gate; choose another section")
-        data *= 10 ** ((target_lufs - loudness) / 20)
+        data, sr, first = read_excerpt(source, offset, duration)
+        loudness, gain = matching_gain_db(data, sr, target_lufs)
+        data *= 10 ** (gain / 20)
         buffers.append(data)
         records.append({"source": str(source.resolve()), "source_hash": content_hash(source),
-                        "start_frame": first, "frames": frames, "sample_rate": sr,
-                        "channels": info.channels, "input_lufs": loudness,
-                        "gain_db": target_lufs - loudness})
+                        "start_frame": first, "frames": len(data), "sample_rate": sr,
+                        "channels": data.shape[1], "input_lufs": loudness,
+                        "gain_db": gain})
     if (records[0]["sample_rate"], records[0]["channels"]) != (records[1]["sample_rate"], records[1]["channels"]):
         raise ValueError("Prepare sources with matching sample rate and channel count first")
-    highest_peak = max(worst_channel_true_peak_dbfs(data.T) for data in buffers)
-    common_trim = min(0.0, tp_ceiling - 0.01 - highest_peak)
+    common_trim = common_trim_db([worst_channel_true_peak_dbfs(data.T) for data in buffers], tp_ceiling)
     output_dir.mkdir(parents=True, exist_ok=True)
     for data, record, path in zip(buffers, records, outputs):
         data *= 10 ** (common_trim / 20)

@@ -92,6 +92,16 @@ allowed. Feedback on an excerpt is associated with its source hash from
 The tool validates scope and version, not whether the evidence is authentic;
 never manufacture a quote, reviewer, or approval source to pass the check.
 
+Experiment preferences are a different record. `tools/blind_round.py --reveal`
+writes one per judged clip with scope `engine_experiment_excerpt`, `artifact`,
+`artifact_hash` (the clip file's SHA-256), `engine` (the candidate), `reviewer`,
+`source`, `quote` (their words, empty when they only picked) and `preference`
+(`best`, `tied_best`, `worst`), and one per phrase for its comment or
+`undecided`. They have no `decision`: a blind "best" is never turned into
+`approved`. When one ledger holds both kinds, pass `tools/review_delivery.py`
+the output of `blind_round.py --delivery-evidence`, not the ledger. Do not open
+a round's key, or say what is in it, before the user has answered.
+
 ## Python environment
 
 Use Python 3.11+ with `requirements.txt` installed (venv, uv or conda) and run
@@ -126,6 +136,7 @@ Mixing and comparison:
 - `tools/cover_assess.py` — measures one run against the original song's separated stems per section; findings with candidate settings (measurement only).
 - `tools/cover_masking.py` — time-local masking map of one vocal over the backing at mix levels.
 - `tools/prepare_audition.py` — paired loudness-matched excerpts with source hashes (linear gain only).
+- `tools/blind_round.py` — blind rounds of several candidates per phrase: anonymous level-matched clips, key, `LISTEN.md`, offline `listen.html`; `--reveal` records the answers as experiment preferences (never an approval).
 - `tools/compare_reference.py` — spectral and loudness comparison against a reference; EQ hypotheses.
 
 Analysis:
